@@ -206,7 +206,6 @@ ros2 action send_goal /semantic/ground_and_navigate \
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Common failure modes and fixes |
 | [`RESULTS.md`](RESULTS.md) | Measured numbers per platform (dev + Jetson when available) |
 | [`CHANGELOG.md`](CHANGELOG.md) | Per-release changes and discovered failure modes |
-| [`AGENTS.md`](AGENTS.md) | Rules for agents working in this repo |
 
 ## Validation
 
@@ -225,7 +224,7 @@ Phase 1: scaffold complete, dev-workstation eval landed.
 
 - Run the eval on Jetson Orin NX (`jetson-orin-nx-25w` and `jetson-orin-nx-15w` profiles in [`RESULTS.md`](RESULTS.md)) and a real indoor rosbag suite.
 - Capture navigation success rate (SR) and SPL with the existing harness.
-- Evaluate a margin-based grounding gate in Phase 5 post-rosbag eval. The ordered Phase 1, 5 checklist is in [`NEXT_STEPS.md`](NEXT_STEPS.md).
+- Evaluate a margin-based grounding gate in Phase 5 post-rosbag eval.
 
 ## Limitations
 
