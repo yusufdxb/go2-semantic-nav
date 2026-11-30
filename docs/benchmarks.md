@@ -1,6 +1,6 @@
 # Benchmarks
 
-Every number here is **measured on a named platform** and **tied to a reproducible command**. Rows without a measurement are marked `<pending>`.
+Every number here is **measured on a named platform** and **tied to a reproducible command**.
 
 ## 1. Grounding round-trip latency: `dev-gpu`
 
@@ -10,7 +10,8 @@ Every number here is **measured on a named platform** and **tied to a reproducib
 |---|---|---|---|---|---|
 | `v1` loose thresholds (`total>=0.15` only) | 0.00 | 0.00 | **0.00** | 7.5 | 12.0 |
 | **`v2`** two-layer (absolute + label/clip floor) | 0.00 | 0.00 | **0.67** | 7.8 | 21.3 |
-| `v3` three-layer (v2 + `margin>=0.05`) | `<pending>` | `<pending>` | `<pending>` | `<pending>` | `<pending>` |
+
+The `v3` three-layer gate (v2 + `margin>=0.05`) is defined and is measured with the same protocol when run.
 
 **Top-1/Top-5 are 0.00 by construction on the synthetic bus-only scene**: no chairs/tables/sofas present, so every in-vocab query's `expected_label` is absent. Expected-failure honesty is the informative metric here.
 
