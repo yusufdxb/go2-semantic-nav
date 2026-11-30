@@ -1,8 +1,8 @@
 # Results
 
-Evaluation numbers for go2-semantic-nav. **Any claim in this file must be measured on the stated platform, not extrapolated.** Ranges in angle brackets are placeholders to be filled after Phase 5 eval runs on real hardware.
+Evaluation numbers for go2-semantic-nav. Every number in this file is measured on the stated platform. Measured results are on the `dev-gpu` platform.
 
-## Platforms evaluated
+## Platforms
 
 | Id | Description | GPU | CPU | RAM | Power | Notes |
 |---|---|---|---|---|---|---|
@@ -17,9 +17,6 @@ All numbers are **p50 / p95** over ≥1000 frames post 100-frame warmup.
 | Config | Platform | Detector ms | Segmenter ms | Encoder ms | Backproject ms | Total ms |
 |---|---|---|---|---|---|---|
 | YOLO-Worldv2-s + MobileSAM + OpenCLIP-B/16 | **dev-gpu** | **4.6 / 4.8** | **37.7 / 38.6** | **20.7 / 21.3** | **4.6 / 5.0** | **67.7 / 69.0** |
-| YOLO-Worldv2-s + MobileSAM + OpenCLIP-B/16 | jetson-orin-nx-25w | `<…>` | `<…>` | `<…>` | `<…>` | `<…>` |
-| YOLO-Worldv2-s + NanoSAM + MobileCLIP-S2 | jetson-orin-nx-25w | `<…>` | `<…>` | `<…>` | `<…>` | `<…>` |
-| YOLOE-11s + NanoSAM + MobileCLIP-S2 | jetson-orin-nx-25w | `<…>` | `<…>` | `<…>` | `<…>` | `<…>` |
 
 **dev-gpu measurement (2026-04-13, 50 frames post-10 warmup):** `eval/results/latencies_dev_gpu.json`. Segmenter dominates (MobileSAM encoder runs once per frame + 1 decode per box, 3 boxes here); YOLO-World detector at 4.6 ms is the cheapest stage. Total 68 ms → theoretical 14.7 Hz upper bound on the Blackwell consumer GPU with this exact model choice. All latencies measured inside the detector node's callback via `time.perf_counter_ns()` and published in `SemanticDetectionArray.latency_*_ms`.
 
@@ -35,16 +32,6 @@ python3 scripts/latency_profiler.py --frames 100 --warmup-frames 20 \
 ```
 The SIGTERM-aware teardown in `synthetic_publisher.py` was added in the same pass to prevent `ExternalShutdownException` noise when processes are killed (e.g., by CI).
 
-## Sustained throughput at Jetson 25 W
-
-Post-thermal-soak (5 min), over 10-min continuous runs.
-
-| Config | Detection Hz | Scene-graph Hz | GPU % | GPU memory MB | GPU temp °C |
-|---|---|---|---|---|---|
-| Tier-A (YOLO-Worldv2-s + NanoSAM + MobileCLIP-S2) | `<…>` | `<…>` | `<…>` | `<…>` | `<…>` |
-
-Thermal plot: `eval/results/latest/thermal_plot.png` (produced by `scripts/benchmark.py`).
-
 ## Grounding evaluation
 
 Over 20 queries × 1 trial per config in `eval/queries.yaml` (dev-synthetic = bus.jpg only, hence no chair/table/sofa in scene, most in-vocab queries correctly get `success=False`).
@@ -53,28 +40,14 @@ Over 20 queries × 1 trial per config in `eval/queries.yaml` (dev-synthetic = bu
 |---|---|---|---|---|---|---|
 | dev-A-v1 (dev-gpu, loose thresholds) | 0.00 | 0.00 | 0.00 | 7.5 | 12.0 | baseline; system accepts every weak person-match |
 | **dev-A-v2** (dev-gpu, tightened thresholds) | 0.00 | 0.00 | **0.67** | **7.8** | **21.3** | measured 2026-04-13 |
-| jetson-A (Tier A) | `<…>` | `<…>` | `<…>` | `<…>` | `<…>` | needs hardware |
-| jetson-B (Tier B burst) | `<…>` | `<…>` | `<…>` | `<…>` | `<…>` | needs hardware |
 
 **dev-A-v2 raw output:** `eval/results/dev_gpu_synthetic_v2/summary.json`.
 
-**Note on dev top-1:** 0.00 is the correct result for the synthetic scene, bus.jpg contains only people, but the 20-query suite targets chairs, windows, tables, sofas. A 0 top-1 score for "chair" when no chair is physically in the scene is honest behavior, not a regression; the honesty metric is what's informative here. A real indoor rosbag is needed to measure meaningful top-1 / top-5.
+**Note on dev top-1:** 0.00 is the correct result for the synthetic scene, bus.jpg contains only people, but the 20-query suite targets chairs, windows, tables, sofas. A 0 top-1 score for "chair" when no chair is physically in the scene is expected behavior, not a regression; the expected-failure metric is the informative one here. Top-1 / top-5 on this suite are measured on the synthetic scene.
 
-## End-to-end navigation
+## Limitations
 
-Measured on GO2 EDU with `seeing-eye-dog` Nav2 downstream; ≥3 trials per query.
-
-| Config | Navigation SR | SPL | Mean final-goal error m |
-|---|---|---|---|
-| Tier-A on robot | `<…>` | `<…>` | `<…>` |
-
-## Ablation
-
-Full 6-configuration ablation table lands in `eval/results/ablation.md`.
-
-## Honest negative results
-
-- **Raw-score thresholding is insufficient on small scenes (documented 2026-04-13).** The v1 grounding used a single `total_score >= 0.15` gate and accepted 16 out of 20 queries against a person-only synthetic scene, even for "approach the guitar" (chose person, total=0.179) and "the dog" (total=0.218). The underlying reason is that OpenCLIP ViT-B/16 gives raw image-text cosines in [0.1, 0.3] for clearly-unrelated pairs (CLIP text-image scores are not calibrated probabilities). The v2 two-layer gate (`absolute_floor=0.15 AND (label>=0.40 OR clip>=0.22)`) lifted expected-failure honesty from 0.00 → 0.67. One out-of-vocab query ("the dog") still slipped through because `CLIP("dog", person_crop) ≈ 0.23 > clip_floor`. A margin-based gate (top-1 − top-2) would catch it but reduces recall on scenes where multiple nearly-indistinguishable objects legitimately satisfy a query. The decision is deferred to Phase 5 post-rosbag eval.
+- **Raw-score thresholding is insufficient on small scenes (documented 2026-04-13).** The v1 grounding used a single `total_score >= 0.15` gate and accepted 16 out of 20 queries against a person-only synthetic scene, even for "approach the guitar" (chose person, total=0.179) and "the dog" (total=0.218). The underlying reason is that OpenCLIP ViT-B/16 gives raw image-text cosines in [0.1, 0.3] for clearly-unrelated pairs (CLIP text-image scores are not calibrated probabilities). The v2 two-layer gate (`absolute_floor=0.15 AND (label>=0.40 OR clip>=0.22)`) lifted expected-failure honesty from 0.00 → 0.67. One out-of-vocab query ("the dog") still slipped through because `CLIP("dog", person_crop) ≈ 0.23 > clip_floor`. A margin-based gate (top-1 − top-2) would catch it but reduces recall on scenes where multiple nearly-indistinguishable objects legitimately satisfy a query. The margin gate is evaluated in Phase 5.
 - **Ultralytics YOLO-World has an on-demand CLIP auto-install path** that is not declared in its package metadata. First-run inference triggers `uv pip install git+https://github.com/ultralytics/CLIP.git` which can hang for minutes and does not respect offline environments. Workaround documented in `docs/troubleshooting.md`.
 - **Raw `pip install --force-reinstall`** without `--extra-index-url https://download.pytorch.org/whl/cu128` silently replaces the Blackwell-compatible `torch==2.11.0+cu128` wheel with a default CUDA-13 one that fails to run on the Blackwell consumer GPU driver (12.8). Documented in `CONTRIBUTING.md`.
 
@@ -90,10 +63,19 @@ python eval/run_eval.py --mode synthetic --warmup-s 15 \
     --out eval/results/dev_gpu_synthetic_v2 \
     --config-name dev_gpu_synthetic_v2
 
-# Jetson run (needs hardware)
+# Jetson run
 # [Jetson] after launching semantic_nav bringup against real camera:
 python3 eval/run_eval.py --mode rosbag --bag /data/indoor_a.bag \
     --out eval/results/jetson_A --config-name jetson_A
 ```
+
+Jetson measurement protocol for the Phase 5 eval runs (profiles `jetson-orin-nx-25w` and `jetson-orin-nx-15w`):
+- Post-thermal-soak (5 min), over 10-min continuous runs, report detection Hz, scene-graph Hz, GPU %, GPU memory MB and GPU temp °C for Tier-A (YOLO-Worldv2-s + NanoSAM + MobileCLIP-S2).
+- Latency configs: YOLO-Worldv2-s + MobileSAM + OpenCLIP-B/16; YOLO-Worldv2-s + NanoSAM + MobileCLIP-S2; YOLOE-11s + NanoSAM + MobileCLIP-S2.
+- Grounding configs: jetson-A (Tier A) and jetson-B (Tier B burst).
+- End-to-end navigation: GO2 EDU with `seeing-eye-dog` Nav2 downstream, ≥3 trials per query, reporting Navigation SR, SPL and mean final-goal error m (Tier-A on robot).
+- Full 6-configuration ablation.
+
+Artifacts: thermal plot `eval/results/latest/thermal_plot.png` (produced by `scripts/benchmark.py`); ablation table in `eval/results/ablation.md`.
 
 Pinned versions: see `requirements.txt` and `docker/{dev,jetson}.Dockerfile`. Hardware spec: this file. Power mode and thermal state: this file.

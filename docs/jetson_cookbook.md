@@ -22,7 +22,7 @@ sudo jetson_clocks
 # NumPy first (pin for cv_bridge compat)
 pip install "numpy<2.0"
 
-# ML stack: do NOT reinstall torch; the JetPack wheel is already present
+# ML stack: do not reinstall torch; the JetPack wheel is already present
 pip install ultralytics open_clip_torch networkx opencv-python pyyaml
 pip install --no-binary=:all: sentencepiece
 pip install git+https://github.com/ChaoningZhang/MobileSAM.git

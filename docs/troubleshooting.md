@@ -65,7 +65,7 @@ ros2 topic info --verbose /camera/color/image_raw
 ### Action returns success=false for a reasonable query
 - **Cause 1:** `stand_off_m` too small, no free pose in the ring.
 - **Cause 2:** object is close to a wall, all sampled stand-off poses are in-obstacle.
-- **Fix:** increase `stand_off_m` or `goal_ring_samples`; or report honestly (this is a legitimate failure mode on tight scenes).
+- **Fix:** increase `stand_off_m` or `goal_ring_samples`; or report the result as is (this is a legitimate failure mode on tight scenes).
 
 ### On Jetson, sustained FPS degrades after a few minutes
 - **Cause:** thermal throttling (expected on Orin NX 25 W with aggressive workload).

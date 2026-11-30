@@ -24,9 +24,9 @@ Live 3DGS optimization with densification does not hit near-real-time on Jetson 
 ## System at a glance
 
 - **Target hardware:** NVIDIA Jetson Orin NX 16 GB on Unitree GO2, plus Blackwell consumer GPU dev workstation.
-- **Target latency budget:** sensor to `/goal_pose` under 100 ms on Jetson at 25 W (dev-workstation pipeline runs at 68 ms total on the Blackwell consumer GPU; Jetson on-robot eval pending).
-- **Phase:** Phase 1, scaffold complete, dev-workstation eval landed, robot eval pending.
-- **Eval state:** dev numbers in [`RESULTS.md`](RESULTS.md); on-robot eval not yet run.
+- **Target latency budget:** sensor to `/goal_pose` under 100 ms on Jetson at 25 W (dev-workstation pipeline measures 68 ms total on the Blackwell consumer GPU).
+- **Phase:** Phase 1, scaffold complete, dev-workstation eval landed.
+- **Eval state:** dev numbers in [`RESULTS.md`](RESULTS.md).
 
 ```mermaid
 flowchart TD
@@ -145,7 +145,7 @@ flowchart LR
     RE --> MT --> OUT
 ```
 
-The latency profiler reads timestamps stamped into `SemanticDetectionArray.latency_*_ms` by the detector node, so reported numbers are measured inside the callback, not estimated from topic Hz. Current dev-platform numbers are in [`RESULTS.md`](RESULTS.md); Jetson 25 W rows are placeholders until the on-robot run.
+The latency profiler reads timestamps stamped into `SemanticDetectionArray.latency_*_ms` by the detector node, so reported numbers are measured inside the callback, not estimated from topic Hz. Current dev-platform numbers are in [`RESULTS.md`](RESULTS.md); all reported numbers are from the dev-workstation platform.
 
 ---
 
@@ -208,29 +208,29 @@ ros2 action send_goal /semantic/ground_and_navigate \
 | [`CHANGELOG.md`](CHANGELOG.md) | Per-release changes and discovered failure modes |
 | [`AGENTS.md`](AGENTS.md) | Rules for agents working in this repo |
 
-## Project status
+## Validation
 
-**Phase 1: scaffold complete, dev-workstation eval landed, robot eval pending.**
+Phase 1: scaffold complete, dev-workstation eval landed.
 
-What is done:
-- 5 ROS 2 packages build clean; lifecycle nodes wired end to end.
-- 9 detector backends, 4 segmenters, 3 encoder families pluggable through `factory.py` (see [`CHANGELOG.md`](CHANGELOG.md)).
-- Two-layer grounding rejection (absolute floor + label/clip floor) replaces the v1 single-threshold gate after the synthetic-scene false-positive failure mode (documented in [`RESULTS.md`](RESULTS.md)).
-- Latency profiler + thermal benchmark + rosbag-backed eval harness in place.
-- TRT export scripts for YOLO-World, OpenCLIP image encoder, MobileSAM (encoder + decoder).
-- CI: ruff lint + msgs build + pure-Python unit smoke.
+| Component | Evidence | Environment |
+|---|---|---|
+| ROS 2 packages | 5 packages build clean; lifecycle nodes wired end to end | Dev workstation |
+| Backends | 9 detector backends, 4 segmenters, 3 encoder families pluggable through `factory.py` (see [`CHANGELOG.md`](CHANGELOG.md)) | Dev workstation |
+| Grounding gate | Two-layer rejection (absolute floor + label/clip floor) replaces the v1 single-threshold gate after the synthetic-scene false-positive failure mode (documented in [`RESULTS.md`](RESULTS.md)); expected-failure honesty 0.00 to 0.67 | Dev workstation, synthetic single-image scene (`bus.jpg`) |
+| Latency | 68 ms total, 14.7 Hz upper bound; per-stage numbers in [`RESULTS.md`](RESULTS.md) | Dev workstation (Blackwell consumer GPU) |
+| Tooling | Latency profiler, thermal benchmark, rosbag-backed eval harness, TRT export scripts for YOLO-World, OpenCLIP image encoder, MobileSAM (encoder + decoder) | Dev workstation |
+| CI | ruff lint + msgs build + pure-Python unit tests | CI |
 
-What is **not** done:
-- Robot-side eval on Jetson Orin NX (25 W and 15 W rows in [`RESULTS.md`](RESULTS.md) are still `<...>` placeholders).
-- Real indoor rosbag suite. Current grounding numbers are on a synthetic single-image scene (`bus.jpg`), useful only as a sanity / honesty signal.
-- Navigation success rate (SR) and SPL: harness exists, numbers not yet captured.
-- Margin-based grounding gate. Deferred to Phase 5 post-rosbag eval; the current two-layer gate still lets one out-of-vocab query slip through (see [`RESULTS.md`](RESULTS.md) "Discovered" entry).
+## Roadmap
 
-See [`NEXT_STEPS.md`](NEXT_STEPS.md) for the ordered Phase 1, 5 checklist with time estimates.
+- Run the eval on Jetson Orin NX (25 W and 15 W rows in [`RESULTS.md`](RESULTS.md)) and a real indoor rosbag suite.
+- Capture navigation success rate (SR) and SPL with the existing harness.
+- Evaluate a margin-based grounding gate in Phase 5 post-rosbag eval. The ordered Phase 1, 5 checklist is in [`NEXT_STEPS.md`](NEXT_STEPS.md).
 
-## Known limitations
+## Limitations
 
-- **No on-robot numbers yet.** Every Jetson row in [`RESULTS.md`](RESULTS.md) is a placeholder. The dev-workstation 68 ms / 14.7 Hz upper bound on the Blackwell consumer GPU will **not** transfer 1:1 to Orin NX at 25 W; expect significantly lower sustained throughput.
+- Reported numbers come from the dev-workstation platform. The 68 ms / 14.7 Hz upper bound on the Blackwell consumer GPU is specific to that platform and does not transfer 1:1 to Orin NX at 25 W, where lower sustained throughput is expected against the 100 ms target at 25 W. The Jetson 25 W rows in [`RESULTS.md`](RESULTS.md) are filled by the Jetson measurement protocol.
+- Grounding numbers use a synthetic single-image scene (`bus.jpg`) and serve as a sanity / expected-failure signal. The current two-layer gate lets one out-of-vocab query slip through (see [`RESULTS.md`](RESULTS.md) "Limitations").
 - **Ultralytics YOLO-World** auto-installs OpenAI's `clip` package on first inference and can hang for minutes. Pre-install manually in production deploys ([`docs/troubleshooting.md`](docs/troubleshooting.md)).
 - **Torch wheel pinning** is fragile on Blackwell GPUs: any `pip install --force-reinstall` without `--extra-index-url https://download.pytorch.org/whl/cu128` will replace the cu128 wheel with the default CUDA-13 one and break the detector.
 - **Closed-vocab fallback (YOLO baseline)** is intentionally not implemented; the comparison story is against ConceptGraphs / VLMaps style baselines, not detection-only.

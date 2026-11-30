@@ -46,7 +46,7 @@ source /opt/ros/humble/setup.bash
 cd ros2_ws && colcon build --symlink-install
 source install/setup.bash
 
-# Smoke test
+# Integration check
 python scripts/smoke_test_integration.py --text "person"
 ```
 
@@ -79,7 +79,7 @@ docs(jetson): add NanoSAM engine path env var
 - Keep PRs scoped: one capability per PR, diff ≤ ~500 LOC where practical.
 - Include a validation note: which check you ran, which hardware if relevant.
 - Update `docs/` and `RESULTS.md` when your change affects them.
-- Do NOT force-push shared branches.
+- Do not force-push shared branches.
 
 ## When you hit a build or env issue
 
