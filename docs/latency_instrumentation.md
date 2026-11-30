@@ -60,7 +60,7 @@ Output JSON structure:
 - **Include the frame rate you drove the detector at.** A 60-Hz publisher hitting a 200 ms stage will show queuing, not detection latency.
 - **Compare against optimized NumPy / PyTorch before claiming CUDA / TRT wins.** A TRT INT8 run that's 3× faster than unoptimized PyTorch FP32 proves nothing; compare to FP16 PyTorch.
 
-## Example honest table row (template)
+## Example table row (template)
 
 | config | platform | warmup | frames | detector p50/p95 | total p50/p95 | sustained Hz |
 |---|---|---|---|---|---|---|

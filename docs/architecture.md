@@ -15,7 +15,7 @@ The overlay touches only the perception-and-grounding part of the loop; navigati
 
 Pure live 3DGS is the wrong core representation on Jetson Orin NX 16 GB at the 25 W thermal cap:
 
-1. **Latency.** Online GS with densification takes multi-second updates under thermal throttling. "Near real-time" becomes dishonest.
+1. **Latency.** Online GS with densification takes multi-second updates under thermal throttling. "Near real-time" becomes misleading.
 2. **Decoupled payload.** GS is *rendering*. The semantic payload that grounds language still comes from a separate VLM (CLIP/OpenCLIP/SigLIP). GS adds cost, not grounding power.
 3. **Wrong evaluation surface.** You end up benchmarking PSNR/SSIM, not navigation success.
 4. **Research family.** ConceptGraphs (ICRA'24), OK-Robot (RSS'24), VLMaps (ICRA'23), HOV-SG (ICCV'23), CLIO, every recent paper that runs on a real robot uses an object-centric semantic graph. That is the active surface.

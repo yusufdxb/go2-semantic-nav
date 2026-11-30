@@ -21,7 +21,7 @@ cd ros2_ws
 colcon build --symlink-install
 source install/setup.bash
 
-# Smoke test: should show 5 packages
+# Integration check: should show 5 packages
 ros2 pkg list | grep go2_
 ```
 
@@ -63,7 +63,7 @@ mkdir -p ~/go2_ws_overlay/src && cd ~/go2_ws_overlay/src
 git clone git@github.com:<owner>/go2-semantic-nav.git
 cd ~/go2_ws_overlay && ln -s src/go2-semantic-nav/ros2_ws/src . 2>/dev/null || true
 
-# PyTorch on Jetson: use NVIDIA's wheel, NOT pip default
+# PyTorch on Jetson: use NVIDIA's wheel, not the pip default
 # https://forums.developer.nvidia.com/t/pytorch-for-jetson/72048
 pip install --extra-index-url https://download.pytorch.org/whl/cu128 \
     torch==2.3.0 torchvision==0.18.0

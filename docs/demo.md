@@ -58,7 +58,7 @@ ros2 action send_goal /semantic/ground_and_navigate \
 
 If the scene graph does not contain a window (it typically will, via open-vocab prompts), the action returns `success=false, message='no reachable pose near matching object'`. The recovery narration:
 
-> "The system is honest about failure. It returned no-reachable-pose, didn't make up a goal, and Nav2 was never given a bad command."
+> "The system reports failure plainly. It returned no-reachable-pose, didn't make up a goal, and Nav2 was never given a bad command."
 
 ## Fallback demos (if robot can't move)
 
@@ -73,11 +73,11 @@ If scene-graph is empty:
 ## What to emphasize on camera
 
 - **Open vocabulary.** Try a class not in the prompt list mid-demo ("approach the backpack"), the system may or may not find it; use this to talk about the burst-mode OWLv2 fallback.
-- **Failure honesty.** Show a query that returns `success=false` rather than hiding it.
+- **Failure reporting.** Show a query that returns `success=false` rather than hiding it.
 - **Edge deployment.** In `tegrastats`, point out sustained GPU <90% at 25 W during steady-state detection.
 - **Modularity.** Kill the detector node mid-demo: `ros2 lifecycle set /go2_open_vocab_detector deactivate`. The seeing-eye-dog stack keeps running.
 
-## What NOT to say on camera
+## What to avoid saying on camera
 
 - Do not claim "3D Gaussian Splatting", the representation is object-centric scene graph + CLIP.
 - Do not claim "end-to-end learned", grounding has a parser + CLIP scoring + geometric relation resolver, not a policy network.

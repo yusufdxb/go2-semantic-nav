@@ -61,14 +61,14 @@ Plots:
 - Line chart: sustained FPS vs time over 10-min run (thermal plot on Jetson)
 - Ablation table: {detector × encoder} heatmap for top-1 grounding
 
-## Honest negative results to report
+## Negative results to report
 
 Include:
 - At least one config where attribute disambiguation failed (e.g., "red chair" chose a different red object).
 - At least one config where CLIP similarity ranked the wrong object higher despite correct label.
 - Jetson p99 latency when sustained operation drifts into thermal throttling.
 
-Hiding failures is a dishonest paper; reporting them is what makes the work credible.
+Reporting failures makes the work credible.
 
 ## How to run
 
