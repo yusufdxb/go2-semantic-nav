@@ -19,7 +19,7 @@ Not out of the box. The rule-based parser is English-only; the LLM parser fallba
 Out of scope for this repo, the scene graph is a snapshot, not a tracker. `GO2-seeing-eye-dog` has a working person-follower using closed-vocab YOLO that we explicitly do not duplicate.
 
 ## Why 20 queries instead of hundreds?
-Small, categorized eval. 20 well-constructed queries with explicit `easy/medium/hard/expected-failure` categorization tell you more than 200 shallow ones, especially when you also measure expected-failure honesty (refusing to guess on out-of-vocabulary targets). Scale up after the baseline is stable.
+Small, categorized eval. 20 well-constructed queries with explicit `easy/medium/hard/expected-failure` categorization tell you more than 200 shallow ones, especially when you also measure expected-failure rejection (refusing to guess on out-of-vocabulary targets). Scale up after the baseline is stable.
 
 ## What's Tier-A / B / C?
 Deploy profiles in `docs/architecture.md` §"Model backends":

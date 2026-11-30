@@ -118,7 +118,7 @@ flowchart TD
     class YW,MS,OC active
 ```
 
-Bold-outlined backends are the **default dev profile** (YOLO-World v2-s + MobileSAM + OpenCLIP ViT-B/16, measured at 68 ms total on `dev-gpu`). The planned **Jetson Tier-A** profile swaps to NanoSAM + MobileCLIP-S2; numbers pending the on-robot run. See [`docs/system_diagram.md`](docs/system_diagram.md) for the full backend plug points view and [`RESULTS.md`](RESULTS.md) for measured latencies.
+Bold-outlined backends are the **default dev profile** (YOLO-World v2-s + MobileSAM + OpenCLIP ViT-B/16, measured at 68 ms total on `dev-gpu`). The **Jetson Tier-A** profile design swaps to NanoSAM + MobileCLIP-S2; measuring it on the Orin is on the Roadmap. See [`docs/system_diagram.md`](docs/system_diagram.md) for the full backend plug points view and [`RESULTS.md`](RESULTS.md) for measured latencies.
 
 ---
 
@@ -133,7 +133,7 @@ flowchart LR
     LP["scripts/latency_profiler.py<br/>per-stage p50/p95 from /semantic/detections"]
     TB["scripts/run_thermal_benchmark.py<br/>10-min soak + sustained Hz (tegrastats)"]
     RE["eval/run_eval.py<br/>synthetic and rosbag modes"]
-    MT["eval/metrics.py<br/>top-1, top-5, honesty, SR/SPL"]
+    MT["eval/metrics.py<br/>top-1, top-5, expected-failure rejection, SR/SPL"]
     OUT["eval/results/*.json<br/>RESULTS.md (committed)"]
 
     DS --> LP
@@ -216,20 +216,20 @@ Phase 1: scaffold complete, dev-workstation eval landed.
 |---|---|---|
 | ROS 2 packages | 5 packages build clean; lifecycle nodes wired end to end | Dev workstation |
 | Backends | 9 detector backends, 4 segmenters, 3 encoder families pluggable through `factory.py` (see [`CHANGELOG.md`](CHANGELOG.md)) | Dev workstation |
-| Grounding gate | Two-layer rejection (absolute floor + label/clip floor) replaces the v1 single-threshold gate after the synthetic-scene false-positive failure mode (documented in [`RESULTS.md`](RESULTS.md)); expected-failure honesty 0.00 to 0.67 | Dev workstation, synthetic single-image scene (`bus.jpg`) |
+| Grounding gate | Two-layer rejection (absolute floor + label/clip floor) replaces the v1 single-threshold gate after the synthetic-scene false-positive failure mode (documented in [`RESULTS.md`](RESULTS.md)); expected-failure rejection 0.00 to 0.67 | Dev workstation, synthetic single-image scene (`bus.jpg`) |
 | Latency | 68 ms total, 14.7 Hz upper bound; per-stage numbers in [`RESULTS.md`](RESULTS.md) | Dev workstation (Blackwell consumer GPU) |
 | Tooling | Latency profiler, thermal benchmark, rosbag-backed eval harness, TRT export scripts for YOLO-World, OpenCLIP image encoder, MobileSAM (encoder + decoder) | Dev workstation |
 | CI | ruff lint + msgs build + pure-Python unit tests | CI |
 
 ## Roadmap
 
-- Run the eval on Jetson Orin NX (25 W and 15 W rows in [`RESULTS.md`](RESULTS.md)) and a real indoor rosbag suite.
+- Run the eval on Jetson Orin NX (`jetson-orin-nx-25w` and `jetson-orin-nx-15w` profiles in [`RESULTS.md`](RESULTS.md)) and a real indoor rosbag suite.
 - Capture navigation success rate (SR) and SPL with the existing harness.
 - Evaluate a margin-based grounding gate in Phase 5 post-rosbag eval. The ordered Phase 1, 5 checklist is in [`NEXT_STEPS.md`](NEXT_STEPS.md).
 
 ## Limitations
 
-- Reported numbers come from the dev-workstation platform. The 68 ms / 14.7 Hz upper bound on the Blackwell consumer GPU is specific to that platform and does not transfer 1:1 to Orin NX at 25 W, where lower sustained throughput is expected against the 100 ms target at 25 W. The Jetson 25 W rows in [`RESULTS.md`](RESULTS.md) are filled by the Jetson measurement protocol.
+- Reported numbers come from the dev-workstation platform. The 68 ms / 14.7 Hz upper bound on the Blackwell consumer GPU is specific to that platform and does not transfer 1:1 to Orin NX at 25 W, where significantly lower sustained throughput is expected against the 100 ms target at 25 W. [`RESULTS.md`](RESULTS.md) defines the Jetson measurement protocol.
 - Grounding numbers use a synthetic single-image scene (`bus.jpg`) and serve as a sanity / expected-failure signal. The current two-layer gate lets one out-of-vocab query slip through (see [`RESULTS.md`](RESULTS.md) "Limitations").
 - **Ultralytics YOLO-World** auto-installs OpenAI's `clip` package on first inference and can hang for minutes. Pre-install manually in production deploys ([`docs/troubleshooting.md`](docs/troubleshooting.md)).
 - **Torch wheel pinning** is fragile on Blackwell GPUs: any `pip install --force-reinstall` without `--extra-index-url https://download.pytorch.org/whl/cu128` will replace the cu128 wheel with the default CUDA-13 one and break the detector.

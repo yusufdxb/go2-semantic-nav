@@ -36,18 +36,18 @@ The SIGTERM-aware teardown in `synthetic_publisher.py` was added in the same pas
 
 Over 20 queries × 1 trial per config in `eval/queries.yaml` (dev-synthetic = bus.jpg only, hence no chair/table/sofa in scene, most in-vocab queries correctly get `success=False`).
 
-| Config | Top-1 | Top-5 | Expected-failure honesty | Grounding p50 ms | Grounding p95 ms | Notes |
+| Config | Top-1 | Top-5 | Expected-failure rejection | Grounding p50 ms | Grounding p95 ms | Notes |
 |---|---|---|---|---|---|---|
 | dev-A-v1 (dev-gpu, loose thresholds) | 0.00 | 0.00 | 0.00 | 7.5 | 12.0 | baseline; system accepts every weak person-match |
 | **dev-A-v2** (dev-gpu, tightened thresholds) | 0.00 | 0.00 | **0.67** | **7.8** | **21.3** | measured 2026-04-13 |
 
 **dev-A-v2 raw output:** `eval/results/dev_gpu_synthetic_v2/summary.json`.
 
-**Note on dev top-1:** 0.00 is the correct result for the synthetic scene, bus.jpg contains only people, but the 20-query suite targets chairs, windows, tables, sofas. A 0 top-1 score for "chair" when no chair is physically in the scene is expected behavior, not a regression; the expected-failure metric is the informative one here. Top-1 / top-5 on this suite are measured on the synthetic scene.
+**Note on dev top-1:** 0.00 is the correct result for the synthetic scene, bus.jpg contains only people, but the 20-query suite targets chairs, windows, tables, sofas. A 0 top-1 score for "chair" when no chair is physically in the scene is expected behavior, not a regression; the expected-failure metric is the informative one here. Top-1 / top-5 on this suite are measured on the synthetic scene; meaningful top-1 / top-5 come from the real indoor rosbag suite on the Roadmap.
 
 ## Limitations
 
-- **Raw-score thresholding is insufficient on small scenes (documented 2026-04-13).** The v1 grounding used a single `total_score >= 0.15` gate and accepted 16 out of 20 queries against a person-only synthetic scene, even for "approach the guitar" (chose person, total=0.179) and "the dog" (total=0.218). The underlying reason is that OpenCLIP ViT-B/16 gives raw image-text cosines in [0.1, 0.3] for clearly-unrelated pairs (CLIP text-image scores are not calibrated probabilities). The v2 two-layer gate (`absolute_floor=0.15 AND (label>=0.40 OR clip>=0.22)`) lifted expected-failure honesty from 0.00 → 0.67. One out-of-vocab query ("the dog") still slipped through because `CLIP("dog", person_crop) ≈ 0.23 > clip_floor`. A margin-based gate (top-1 − top-2) would catch it but reduces recall on scenes where multiple nearly-indistinguishable objects legitimately satisfy a query. The margin gate is evaluated in Phase 5.
+- **Raw-score thresholding is insufficient on small scenes (documented 2026-04-13).** The v1 grounding used a single `total_score >= 0.15` gate and accepted 16 out of 20 queries against a person-only synthetic scene, even for "approach the guitar" (chose person, total=0.179) and "the dog" (total=0.218). The underlying reason is that OpenCLIP ViT-B/16 gives raw image-text cosines in [0.1, 0.3] for clearly-unrelated pairs (CLIP text-image scores are not calibrated probabilities). The v2 two-layer gate (`absolute_floor=0.15 AND (label>=0.40 OR clip>=0.22)`) lifted expected-failure rejection from 0.00 → 0.67. One out-of-vocab query ("the dog") still slipped through because `CLIP("dog", person_crop) ≈ 0.23 > clip_floor`. A margin-based gate (top-1 − top-2) would catch it but reduces recall on scenes where multiple nearly-indistinguishable objects legitimately satisfy a query. The margin gate is evaluated in Phase 5.
 - **Ultralytics YOLO-World has an on-demand CLIP auto-install path** that is not declared in its package metadata. First-run inference triggers `uv pip install git+https://github.com/ultralytics/CLIP.git` which can hang for minutes and does not respect offline environments. Workaround documented in `docs/troubleshooting.md`.
 - **Raw `pip install --force-reinstall`** without `--extra-index-url https://download.pytorch.org/whl/cu128` silently replaces the Blackwell-compatible `torch==2.11.0+cu128` wheel with a default CUDA-13 one that fails to run on the Blackwell consumer GPU driver (12.8). Documented in `CONTRIBUTING.md`.
 
@@ -76,6 +76,6 @@ Jetson measurement protocol for the Phase 5 eval runs (profiles `jetson-orin-nx-
 - End-to-end navigation: GO2 EDU with `seeing-eye-dog` Nav2 downstream, ≥3 trials per query, reporting Navigation SR, SPL and mean final-goal error m (Tier-A on robot).
 - Full 6-configuration ablation.
 
-Artifacts: thermal plot `eval/results/latest/thermal_plot.png` (produced by `scripts/benchmark.py`); ablation table in `eval/results/ablation.md`.
+When run, `scripts/run_thermal_benchmark.py` writes `thermal.csv` and `thermal_plot.png` under `eval/results/thermal/` (default `--out`).
 
 Pinned versions: see `requirements.txt` and `docker/{dev,jetson}.Dockerfile`. Hardware spec: this file. Power mode and thermal state: this file.
