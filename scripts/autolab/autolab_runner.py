@@ -1,0 +1,1117 @@
+#!/usr/bin/env python3
+"""Autonomous lab session runner (runs ON the robot computer). Contract: docs/autonomous_lab.md.
+
+    autolab_runner.py --root ~/gsn_lab/sessions --session 20261207T150000Z [--stages 0-7] [--dry-run]
+    autolab_runner.py --root ~/gsn_lab/sessions --resume 20261207T150000Z
+
+Started detached by `run_lab.sh autonomous` (setsid nohup, through LabLink), so it keeps going if
+the control link drops. State lives in the session folder:
+
+  session.json   atomic checkpoint after every step (stage, step, attempts, budgets used)
+  ledger.jsonl   append-only, fsynced: every plan, motion request/result, segment, fit, decision
+  split.json     viewpoint/turn -> fit | heldout, written before any of its data is captured
+  capture/<segment>/, results/<stage>/, logs/, pids/
+
+Resume: preflight re-runs, the odometry origin is kept (if odometry was reset the geofence origin
+becomes the current pose, logged), and the first unfinished step runs. A step that was running when
+the runner died is repeated, never assumed done: motion steps target absolute poses, so a repeat
+only moves what is left; capture folders of the dead attempt are set aside, never overwritten.
+
+The runner never publishes a velocity. Motion = bounded JSON requests to primitive_server.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import planner as P  # noqa: E402
+import segments as S  # noqa: E402
+from transport import SystemProbe  # noqa: E402
+
+STAGES = {  # number: (name, needs, robot, budget)  budget: attempts / motions / wall_s
+    0: ("preflight", [], "still", {"attempts": 1, "motions": 0, "wall_s": 180}),
+    1: ("bringup", [0], "still", {"attempts": 2, "motions": 2, "wall_s": 300}),
+    2: ("survey", [1], "turns", {"attempts": 2, "motions": 24, "wall_s": 900}),
+    3: ("latency", [1], "turns", {"attempts": 2, "motions": 3 * 2 * P.LATENCY_TURNS + 8, "wall_s": 1200}),
+    4: ("viewpoints", [2], "walks", {"attempts": 2, "motions": 160, "wall_s": 2400}),
+    5: ("calibrate", [4], "still", {"attempts": 2, "motions": 160, "wall_s": 5400}),
+    6: ("evaluate", [5], "still", {"attempts": 2, "motions": 0, "wall_s": 900}),
+    7: ("clockab", [1], "still", {"attempts": 1, "motions": 0, "wall_s": 1500}),
+    8: ("mapping", [6], "walks", {"attempts": 1, "motions": 0, "wall_s": 60}),
+    9: ("grounding", [8], "still", {"attempts": 1, "motions": 0, "wall_s": 60}),
+    10: ("semantic_nav", [9], "nav", {"attempts": 1, "motions": 0, "wall_s": 60}),
+}
+LATE_STAGES = (8, 9, 10)
+DONE = ("passed", "failed", "skipped")
+SAFETY_REFUSAL = re.compile(r"geofence|limit|busy|invalid|reject|unknown kind|not enabled", re.I)
+CLOCK_MIN_UNIX = 1767225600   # 2026-01-01: the Orin has no RTC and boots at 1970 unless run_lab.sh set it
+GROOT_PATTERNS = ("mosaic_node", "mosaic_bt_runner", "groot_system.launch")
+SECOND_RELAY_PATTERNS = ("go2_state_relay_node",)   # go2_localization's relay; autonomous uses MOSAIC's
+
+
+@dataclass
+class Config:
+    lab: str = os.path.expanduser("~/gsn_lab")
+    python: str = sys.executable
+    recorder: list = field(default_factory=lambda: [sys.executable, os.path.expanduser("~/gsn_lab/bin/capture_recorder.py")])
+    recorder_extra: list = field(default_factory=list)   # --intrinsics/--extrinsics/--latency-s (set by bringup files)
+    intrinsics: str = ""              # default: the files `jetson_lab.sh autoup` writes into the session folder
+    extrinsics: str = ""
+    latency_s: str = ""
+    bringup_cmd: list = field(default_factory=lambda: ["bash", os.path.expanduser("~/gsn_lab/bin/jetson_lab.sh"), "autoup"])
+    clockab_config_cmd: list = field(default_factory=lambda: ["bash", os.path.expanduser("~/gsn_lab/bin/jetson_lab.sh"), "autoclockab"])
+    clockab_cmd: list = field(default_factory=lambda: ["bash", os.path.expanduser("~/gsn_lab/bin/jetson_lab.sh"), "clockab_run", "6"])
+    calibrate_cmd: list = field(default_factory=lambda: [sys.executable, os.path.expanduser("~/gsn_lab/repo/scripts/calib/targetless/calibrate.py")])
+    latency_cmd: list = field(default_factory=lambda: [sys.executable, os.path.expanduser("~/gsn_lab/repo/scripts/calib/targetless/latency_split.py")])
+    evaluate_cmd: list = field(default_factory=list)      # optional external evaluator; default summarises calibrate
+    commit: str = "unknown"
+    camera_topic: str = "/camera/front/image_raw"
+    depth_topic: str = "/camera/front/lidar_depth"
+    cloud_topic: str = "/go2/lidar/points"
+    odom_topic: str = "/odom"
+    sport_topics: list = field(default_factory=lambda: ["/utlidar/robot_odom", "/utlidar/cloud_deskewed"])
+    min_soc_start: float = 30.0       # mosaic-go2 lab preflight default
+    min_soc_motion: float = 20.0
+    max_motor_c: float = 70.0         # mosaic-go2 preflight_rules.MAX_MOTOR_C
+    require_battery: bool = False     # Unknown battery (no unitree_go LowState) is a WARN unless set
+    min_disk_gb: float = 5.0
+    rate_window_s: float = 3.0
+    capture_retries: int = 2
+    clear_hold_s: float = 5.0         # a safety stop must read clear this long before motion resumes
+    pause_budget_s: float = 1800.0    # total PAUSED_SAFETY time per session before motion stages give up
+    geofence_m: float = P.GEOFENCE_M
+    obstacle_z: list = field(default_factory=lambda: [0.15, 1.2])   # obstacle band, odom frame (ground ~0)
+    base_height_m: float = 0.30
+    settle_s: float = 1.0             # still time before a static segment and around a latency turn
+    enable_late_stages: bool = False
+    tool_timeout_s: float = 3600.0
+    poll_s: float = 0.05
+
+    @classmethod
+    def load(cls, path: str | None, **over) -> "Config":
+        d = {}
+        if path:
+            with open(path) as f:
+                d = json.load(f)
+        d.update({k: v for k, v in over.items() if v is not None})
+        return cls(**d)
+
+
+class SafetyPause(Exception):
+    """Motion ended by e-stop / guardian / shield / lease loss / no result: go to PAUSED_SAFETY."""
+
+
+class StageFailed(Exception):
+    pass
+
+
+class MotionRefused(Exception):
+    """The server refused a request (limits, geofence, busy): the robot did not move."""
+
+
+def utc() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def write_json_atomic(path: str, obj) -> None:
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    dfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+class Ledger:
+    def __init__(self, path: str):
+        self.path = path
+        self.seq = 0
+        if os.path.exists(path):
+            with open(path) as f:
+                self.seq = sum(1 for _ in f)
+
+    def append(self, _kind: str, **data) -> dict:
+        self.seq += 1
+        rec = {"seq": self.seq, "t": utc(), "kind": _kind, **data}
+        with open(self.path, "a") as f:
+            f.write(json.dumps(rec, default=float) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return rec
+
+
+def parse_stages(spec: str | None) -> list[int]:
+    if not spec:
+        return list(range(0, 8))
+    out: list[int] = []
+    for part in spec.split(","):
+        if "-" in part:
+            a, b = part.split("-")
+            out += list(range(int(a), int(b) + 1))
+        else:
+            out.append(int(part))
+    bad = [s for s in out if s not in STAGES]
+    if bad:
+        raise ValueError(f"unknown stages {bad}")
+    return sorted(set(out))
+
+
+class Runner:
+    def __init__(self, sdir: str, cfg: Config, transport, probe=None, bringup=None):
+        self.sdir, self.cfg, self.tx = sdir, cfg, transport
+        self.probe = probe or SystemProbe()
+        self.bringup = bringup or ProcBringup(self)
+        os.makedirs(sdir, exist_ok=True)
+        for d in ("capture", "results", "logs", "pids"):
+            os.makedirs(os.path.join(sdir, d), exist_ok=True)
+        self.ledger = Ledger(os.path.join(sdir, "ledger.jsonl"))
+        self.spath = os.path.join(sdir, "session.json")
+        self.last_tick = time.monotonic()
+        self.s: dict = {}
+        self.req_n = 0
+
+    # ---------------------------------------------------------------- state
+    def save(self) -> None:
+        self.s["updated"] = utc()
+        write_json_atomic(self.spath, self.s)
+
+    def stage(self, n: int) -> dict:
+        return self.s["stages"][str(n)]
+
+    def tick(self, dt: float = 0.0) -> None:
+        t_end = time.monotonic() + dt
+        while True:
+            self.last_tick = time.monotonic()
+            left = t_end - self.last_tick
+            if left <= 0:
+                return
+            time.sleep(min(self.cfg.poll_s, left))
+
+    def compute(self, fn):
+        """Run CPU work (planning, scoring) off the main loop so the gated heartbeat keeps ticking."""
+        import concurrent.futures as cf
+        with cf.ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(fn)
+            while not fut.done():
+                self.tick(0.05)
+            return fut.result()
+
+    def new_session(self, sid: str, stages: list[int], dry_run: bool) -> None:
+        self.s = {"v": 1, "session": sid, "created": utc(), "state": "RUNNING", "dry_run": dry_run,
+                  "stages_selected": stages, "origin": None, "last_pose_odom": None, "pause_used_s": 0.0,
+                  "safety_locked": False, "needs_stand": False, "resumes": 0,
+                  "stages": {str(n): {"name": STAGES[n][0], "status": "pending", "attempts": 0, "motions": 0,
+                                      "wall_s": 0.0, "steps": {}, "running_step": None, "reason": None}
+                             for n in STAGES}}
+        self.save()
+        self.ledger.append("session_start", session=sid, stages=stages, dry_run=dry_run,
+                           config=asdict(self.cfg), commit=self.cfg.commit)
+
+    def load_session(self) -> None:
+        with open(self.spath) as f:
+            self.s = json.load(f)
+        self.s["resumes"] = self.s.get("resumes", 0) + 1
+        for n, st in self.s["stages"].items():
+            if st.get("running_step"):
+                self.ledger.append("step_repeat", stage=int(n), step=st["running_step"],
+                                   why="runner died while the step was running; it is repeated, not assumed done")
+        self.ledger.append("session_resume", resumes=self.s["resumes"], state=self.s["state"])
+        self.save()
+
+    # ---------------------------------------------------------------- frames
+    def to_origin(self, p):
+        o = self.s["origin"]
+        dx, dy = p[0] - o[0], p[1] - o[1]
+        c, s = math.cos(-o[2]), math.sin(-o[2])
+        return (c * dx - s * dy, s * dx + c * dy, P.wrap(p[2] - o[2]))
+
+    def to_odom(self, p):
+        o = self.s["origin"]
+        c, s = math.cos(o[2]), math.sin(o[2])
+        return (o[0] + c * p[0] - s * p[1], o[1] + s * p[0] + c * p[1], P.wrap(p[2] + o[2]))
+
+    def pose_now(self, timeout: float = 3.0):
+        t_end = time.monotonic() + timeout
+        while time.monotonic() < t_end:
+            p = self.tx.pose()
+            if p is not None:
+                return p
+            self.tick(0.05)
+        raise StageFailed("no odometry (/odom) within %.0f s" % timeout)
+
+    def establish_origin(self) -> None:
+        p = self.pose_now()
+        if self.s.get("origin") is None:
+            self.s["origin"] = list(p)
+            self.ledger.append("origin", origin_odom=list(p), why="session start pose = geofence origin")
+        else:
+            last = self.s.get("last_pose_odom")
+            if last is not None and math.hypot(p[0] - last[0], p[1] - last[1]) > 0.5 and math.hypot(p[0], p[1]) < 0.05:
+                self.ledger.append("odom_reset", previous_origin=self.s["origin"], last_pose=last, now=list(p),
+                                   why="odometry was reset: the geofence origin becomes the current pose")
+                self.s["origin"] = list(p)
+            else:
+                self.ledger.append("origin_kept", origin_odom=self.s["origin"], now=list(p))
+        self.s["last_pose_odom"] = list(p)
+        self.save()
+
+    # ---------------------------------------------------------------- safety
+    def safety_clear(self) -> bool:
+        b = self.tx.bridge()
+        g = self.tx.guardian()
+        if b is None:
+            return False
+        if b.get("estopped") is not False or b.get("inhibited") is True:
+            return False
+        if g is not None and str(g.get("state", "")).upper() in ("FIRED", "TRIPPED"):
+            return False
+        return True
+
+    def pause(self, reason: str) -> None:
+        """PAUSED_SAFETY: no motion request until the stop reads clear for clear_hold_s. Never clears it."""
+        self.s["state"] = "PAUSED_SAFETY"
+        self.s["paused_reason"] = reason
+        self.s["needs_stand"] = True
+        self.save()
+        self.ledger.append("paused_safety", reason=reason)
+        t0 = time.monotonic()
+        used0 = self.s.get("pause_used_s", 0.0)
+        since = None
+        while True:
+            self.tick(0.2)
+            now = time.monotonic()
+            if self.safety_clear():
+                since = since or now
+                if now - since >= self.cfg.clear_hold_s:
+                    break
+            else:
+                since = None
+            if used0 + (now - t0) > self.cfg.pause_budget_s:
+                self.s["pause_used_s"] = used0 + (now - t0)
+                self.s["safety_locked"] = True
+                self.save()
+                self.ledger.append("safety_locked", reason=reason, waited_s=round(now - t0, 1),
+                                   why="safety stop not cleared within the pause budget; no more motion this session")
+                raise StageFailed(f"safety stop not cleared ({reason})")
+        self.s["pause_used_s"] = used0 + (time.monotonic() - t0)
+        self.s["state"] = "RUNNING"
+        self.s["paused_reason"] = None
+        self.save()
+        self.ledger.append("safety_cleared", waited_s=round(time.monotonic() - t0, 1))
+
+    # ---------------------------------------------------------------- motion
+    def motion(self, st_n: int, step: str, kind: str, args: dict | None = None) -> dict:
+        args = args or {}
+        st = self.stage(st_n)
+        if self.s.get("safety_locked"):
+            raise StageFailed("motion locked: an earlier safety stop never cleared")
+        if self.s.get("state") == "PAUSED_SAFETY":
+            self.pause(self.s.get("paused_reason") or "paused at resume")
+        if not self.safety_clear() and self.tx.bridge() is not None:
+            raise SafetyPause("bridge reports e-stop/inhibit before the request")
+        low = self.tx.lowstate()
+        if low.get("soc") is not None and low["soc"] < self.cfg.min_soc_motion:
+            raise StageFailed(f"battery {low['soc']} % below the motion floor {self.cfg.min_soc_motion} %")
+        if low.get("motor_max_c") is not None and low["motor_max_c"] > self.cfg.max_motor_c:
+            raise StageFailed(f"motor temperature {low['motor_max_c']} C above {self.cfg.max_motor_c} C")
+        if self.cfg.require_battery and low.get("soc") is None:
+            raise StageFailed("battery unknown and require_battery is set")
+        if self.s.get("needs_stand") and kind != "stand":
+            self.s["needs_stand"] = False
+            self.save()
+            self.motion(st_n, step, "stand")
+        if st["motions"] >= STAGES[st_n][3]["motions"]:
+            raise StageFailed(f"motion budget {STAGES[st_n][3]['motions']} used up")
+        if kind == "walk" and self.s.get("origin") is not None:   # local geofence check before the server's
+            x, y, yaw = self.to_origin(self.pose_now())
+            ex, ey, _ = P.predicted_end((x, y, yaw), [{"kind": kind, "args": args}])
+            if not P.inside_geofence(ex, ey, self.cfg.geofence_m):
+                raise MotionRefused(f"walk would end {math.hypot(ex, ey):.2f} m from origin (> {self.cfg.geofence_m})")
+        self.req_n += 1
+        rid = f"s{st_n}-{step}-{self.s['session'][-7:]}-{self.s['resumes']}-{self.req_n}"
+        deadline = {"turn": 4 + 8 * abs(args.get("rad", 0)), "walk": 6 + 10 * args.get("m", 0),
+                    "backup": 6 + 10 * args.get("m", 0), "hold": args.get("s", 0) + 5}.get(kind, 12)
+        req = {"v": 1, "id": rid, "kind": kind, "args": args, "deadline_s": round(deadline, 1)}
+        st["motions"] += 1
+        self.save()
+        self.ledger.append("motion_request", stage=st_n, step=step, req=req)
+        self.tx.send(req)
+        t_end = time.monotonic() + deadline + 5.0
+        res = None
+        while time.monotonic() < t_end:
+            res = self.tx.result(rid)
+            if res is not None:
+                break
+            self.tick(self.cfg.poll_s)
+        self.ledger.append("motion_result", stage=st_n, step=step, id=rid, result=res)
+        p = self.tx.pose()
+        if p is not None:
+            self.s["last_pose_odom"] = list(p)
+            self.save()
+        if res is None:
+            raise SafetyPause(f"no result for {rid} within {deadline + 5:.0f} s")
+        if not res.get("ok"):
+            reason = str(res.get("reason", ""))
+            if SAFETY_REFUSAL.search(reason) and not re.search(r"estop|e-stop|guardian|shield|lease", reason, re.I):
+                raise MotionRefused(reason)
+            raise SafetyPause(reason or "primitive failed without a reason")
+        return res
+
+    def go_to(self, st_n: int, step: str, vp: P.Viewpoint) -> None:
+        obstacles = self.obstacles()
+        for _ in range(3):   # re-plan from the measured pose after each leg set (odometry-checked walks drift)
+            here = self.to_origin(self.pose_now())
+            reqs = self.compute(lambda: P.legs_to(here, vp, obstacles))
+            if not reqs:
+                return
+            for r in reqs:
+                self.motion(st_n, step, r["kind"], r["args"])
+        rest = P.legs_to(self.to_origin(self.pose_now()), vp, obstacles)
+        if any(r["kind"] == "walk" for r in rest):
+            raise MotionRefused(f"could not reach {vp.id} within 3 leg sets")
+
+    def turn_to(self, st_n: int, step: str, yaw_origin: float) -> None:
+        for _ in range(3):
+            cur = self.to_origin(self.pose_now())[2]
+            chunks = P.turn_chunks(yaw_origin - cur)
+            if not chunks:
+                return
+            for c in chunks:
+                self.motion(st_n, step, "turn", {"rad": P.q4(c)})
+
+    # ---------------------------------------------------------------- steps and captures
+    def step(self, st_n: int, sid: str, fn):
+        st = self.stage(st_n)
+        if sid in st["steps"]:
+            return st["steps"][sid]
+        b = STAGES[st_n][3]
+        if st["wall_s"] + (time.monotonic() - self._stage_t0) > b["wall_s"]:
+            raise StageFailed(f"wall-time budget {b['wall_s']} s used up")
+        while True:
+            st["running_step"] = sid
+            self.save()
+            try:
+                out = fn()
+                break
+            except SafetyPause as e:
+                self.ledger.append("step_interrupted", stage=st_n, step=sid, reason=str(e))
+                self.pause(str(e))
+                self.ledger.append("step_repeat", stage=st_n, step=sid, why="after safety stop cleared")
+        st["steps"][sid] = out
+        st["running_step"] = None
+        self.save()
+        self.ledger.append("step_done", stage=st_n, step=sid, result=out)
+        return out
+
+    def run_file(self, name: str) -> str:
+        """intrinsics / extrinsics / latency_s as written by `jetson_lab.sh autoup` into the session folder."""
+        v = getattr(self.cfg, name, "") or ""
+        p = os.path.join(self.sdir, name)
+        if not v and os.path.exists(p):
+            with open(p) as f:
+                v = f.read().strip()
+        return v
+
+    def rec_extra(self, kind: str) -> list[str]:
+        ex = list(self.cfg.recorder_extra)
+        for name, flag in (("intrinsics", "--intrinsics"), ("extrinsics", "--extrinsics"), ("latency_s", "--latency-s")):
+            v = self.run_file(name)
+            if v:
+                ex += [flag, v]
+        if kind == "yaw":
+            ex += ["--no-clouds"]
+        return ex
+
+    def capture_static(self, st_n: int, name: str) -> dict:
+        """One static segment (robot still, 4 s) with validity checks and retries within budget."""
+        seg_dir = os.path.join(self.sdir, "capture", S.folder("scene", name))
+        last = None
+        for attempt in range(self.cfg.capture_retries + 1):
+            aside = S.set_aside(seg_dir)
+            if aside:
+                self.ledger.append("segment_set_aside", stage=st_n, segment=os.path.basename(seg_dir), to=os.path.basename(aside))
+            self.tick(self.cfg.settle_s)
+            rec = S.start(self.cfg.recorder, os.path.join(self.sdir, "capture"), "scene", name, P.STATIC_SECONDS,
+                          self.rec_extra("scene"), os.path.join(self.sdir, "logs"))
+            rc = S.wait(rec, P.STATIC_SECONDS + 30, self.tick)
+            if rc is None:
+                rec.stop()
+            v = S.validate(seg_dir, "static")
+            v.update({"segment": os.path.basename(seg_dir), "attempt": attempt, "recorder_rc": rc})
+            self.ledger.append("segment", stage=st_n, seg_kind="static", **v)
+            last = v
+            if v["ok"]:
+                return v
+        return last
+
+    def capture_moving(self, st_n: int, segment: str, name: str, motion_fn, kind: str = "moving") -> dict:
+        seg_dir = os.path.join(self.sdir, "capture", S.folder(segment, name))
+        aside = S.set_aside(seg_dir)
+        if aside:
+            self.ledger.append("segment_set_aside", stage=st_n, segment=os.path.basename(seg_dir), to=os.path.basename(aside))
+        rec = S.start(self.cfg.recorder, os.path.join(self.sdir, "capture"), segment, name, 300,
+                      self.rec_extra(segment), os.path.join(self.sdir, "logs"))
+        if not S.wait_ready(rec, 20.0, self.tick):
+            rec.stop()
+            v = {"ok": False, "reasons": ["recorder never became ready"], "segment": os.path.basename(seg_dir)}
+            self.ledger.append("segment", stage=st_n, seg_kind=kind, **v)
+            return v
+        self.tick(self.cfg.settle_s)   # recorder subscribed, robot still before the motion
+        try:
+            out = motion_fn()
+        except BaseException:
+            rec.stop()
+            raise
+        self.tick(self.cfg.settle_s)
+        rc = rec.stop()
+        v = S.validate(seg_dir, kind)
+        v.update({"segment": os.path.basename(seg_dir), "recorder_rc": rc, "motion": out})
+        self.ledger.append("segment", stage=st_n, seg_kind=kind, **v)
+        return v
+
+    def run_tool(self, st_n: int, name: str, cmd: list[str], env_extra: dict | None = None) -> int:
+        log = os.path.join(self.sdir, "logs", f"{name}.log")
+        env = dict(os.environ, GSN_RUN=self.sdir, **(env_extra or {}))
+        self.ledger.append("tool_start", stage=st_n, tool=name, cmd=cmd)
+        with open(log, "ab") as lf:
+            p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
+                                 start_new_session=True)
+            t_end = time.monotonic() + self.cfg.tool_timeout_s
+            while p.poll() is None and time.monotonic() < t_end:
+                self.tick(0.2)
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+                self.ledger.append("tool_end", stage=st_n, tool=name, rc=None, why="timeout")
+                return -1
+        self.ledger.append("tool_end", stage=st_n, tool=name, rc=p.returncode)
+        return p.returncode
+
+    # ---------------------------------------------------------------- split.json
+    def split(self) -> dict:
+        path = os.path.join(self.sdir, "split.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                return json.load(f)
+        return {"rule": "viewpoints ordered by planning time; every third is heldout, starting with the second; "
+                        "latency: odd turns fit, even turns heldout; moving segments R1 only, never held-out scoring",
+                "viewpoints": [], "latency": {"sequences": [], "active_sequence": None}}
+
+    def write_split(self, new: dict) -> None:
+        """Never changes an existing assignment: refuses to write if one would change."""
+        old = {v["id"]: v["split"] for v in self.split()["viewpoints"]}
+        for v in new["viewpoints"]:
+            if v["id"] in old and old[v["id"]] != v["split"]:
+                raise RuntimeError(f"split of {v['id']} would change {old[v['id']]} -> {v['split']}")
+        write_json_atomic(os.path.join(self.sdir, "split.json"), new)
+
+    def add_viewpoints(self, vps: list[P.Viewpoint]) -> None:
+        sp = self.split()
+        known = {v["id"] for v in sp["viewpoints"]}
+        for vp in vps:
+            if vp.id in known:
+                continue
+            d = vp.to_dict()
+            d.update({"planned_utc": utc(), "static_segment": S.folder("scene", vp.id),
+                      "moving_segment": S.folder("scene", f"move_{vp.id}"), "valid": None})
+            sp["viewpoints"].append(d)
+        self.write_split(sp)
+        for vp in vps:
+            self.ledger.append("split_assigned", viewpoint=vp.id, index=vp.index, split=vp.split, round=vp.round,
+                               pose_origin=[vp.x, vp.y, vp.yaw], aim=vp.aim)
+
+    def mark_viewpoint(self, vid: str, valid: bool, pose=None) -> None:
+        sp = self.split()
+        for v in sp["viewpoints"]:
+            if v["id"] == vid:
+                v["valid"] = valid
+                if pose is not None:
+                    v["measured_pose_origin"] = [round(x, 4) for x in pose]
+        self.write_split(sp)
+
+    def viewpoints(self) -> list[P.Viewpoint]:
+        keys = P.Viewpoint.__dataclass_fields__.keys()
+        return [P.Viewpoint(**{k: v[k] for k in keys}) for v in self.split()["viewpoints"]]
+
+    # ---------------------------------------------------------------- survey data for planning
+    def survey(self) -> dict:
+        path = os.path.join(self.sdir, "results", "survey", "survey.json")
+        with open(path) as f:
+            return json.load(f)
+
+    def obstacles(self) -> np.ndarray:
+        p = os.path.join(self.sdir, "results", "survey", "obstacles_xy.npy")
+        return np.load(p) if os.path.exists(p) else np.zeros((0, 2))
+
+    def cloud_xy_origin(self, seg_dir: str, pose_odom) -> np.ndarray:
+        _, cloud = S.load_static(seg_dir)
+        if len(cloud) == 0:
+            return np.zeros((0, 2))
+        frame = "odom"
+        rows = S._read_csv(os.path.join(seg_dir, "clouds.csv"))
+        if rows and len(rows[0]) > 2:
+            frame = rows[0][2]
+        z0, z1 = self.cfg.obstacle_z
+        if frame != "odom":   # base frame: lift by base height, then base -> odom with the still pose
+            zb = cloud[:, 2] + self.cfg.base_height_m
+            keep = (zb >= z0) & (zb <= z1)
+            c, s = math.cos(pose_odom[2]), math.sin(pose_odom[2])
+            xy = np.column_stack([pose_odom[0] + c * cloud[keep, 0] - s * cloud[keep, 1],
+                                  pose_odom[1] + s * cloud[keep, 0] + c * cloud[keep, 1]])
+        else:
+            keep = (cloud[:, 2] >= z0) & (cloud[:, 2] <= z1)
+            xy = cloud[keep, :2]
+        o = self.s["origin"]
+        d = xy - np.array(o[:2])
+        c, s = math.cos(-o[2]), math.sin(-o[2])
+        return np.column_stack([c * d[:, 0] - s * d[:, 1], s * d[:, 0] + c * d[:, 1]])
+
+    # ================================================================ stages
+    def st0_preflight(self, n: int) -> str:
+        checks = self.step(n, "checks", self.preflight_checks)
+        os.makedirs(os.path.join(self.sdir, "results", "preflight"), exist_ok=True)
+        write_json_atomic(os.path.join(self.sdir, "results", "preflight", "report.json"), checks)
+        fails = [c for c in checks if c["result"] == "FAIL"]
+        if fails:
+            raise StageFailed("; ".join(f"{c['check']}: {c['detail']}" for c in fails))
+        return "preflight ok"
+
+    def preflight_checks(self) -> list[dict]:
+        out = []
+
+        def put(name, ok, detail, level="FAIL"):
+            out.append({"check": name, "result": "PASS" if ok is True else (level if ok is False else "UNKNOWN"),
+                        "detail": detail})
+        now = self.probe.unix_time()
+        put("clock", now >= CLOCK_MIN_UNIX, f"unix {now:.0f} (needs >= 2026-01-01; run_lab.sh sets it)")
+        free = self.probe.disk_free_gb(self.sdir)
+        put("disk", free >= self.cfg.min_disk_gb, f"{free:.1f} GB free (min {self.cfg.min_disk_gb})")
+        cmds = [c for c in self.probe.cmdlines() if "autolab_runner" not in c]
+        groot = [c[:120] for c in cmds if any(p in c for p in GROOT_PATTERNS)]
+        put("no GROOT/MOSAIC orchestration", not groot,
+            "none running" if not groot else f"refusing to start, never stopping them: {groot}")
+        relay2 = [c[:120] for c in cmds if any(p in c for p in SECOND_RELAY_PATTERNS)]
+        put("single relay", not relay2, "no go2_localization relay" if not relay2 else
+            f"go2_localization relay running (autonomous mode uses the MOSAIC relay only): {relay2}")
+        g = self.tx.guardian()
+        if g is None:
+            put("no lease holder", True, "no /mosaic/guardian/status (no guardian running)")
+        else:
+            bound = (g.get("bound_token") is not None) or str(g.get("state", "UNBOUND")).upper() != "UNBOUND"
+            ours = self.bringup.ours_alive()
+            put("no lease holder", (not bound) or ours,
+                f"guardian state={g.get('state')} bound_token={g.get('bound_token')}" + (" (our own safety stack)" if bound and ours else ""))
+        rates = self.tx.topic_rates(self.cfg.sport_topics, self.cfg.rate_window_s)
+        put("sport service on", all(r >= 1.0 for r in rates.values()),
+            ", ".join(f"{t} {r:.1f} Hz" for t, r in rates.items()) + ("" if all(r >= 1.0 for r in rates.values())
+                                                                      else " (sport service off: switch it on with the app/remote)"))
+        low = self.tx.lowstate()
+        soc, mc = low.get("soc"), low.get("motor_max_c")
+        if soc is None:
+            put("battery", False if self.cfg.require_battery else None,
+                "Unknown: no /lowstate bms_state.soc " + ("(unitree_go messages not importable)" if not low.get("available") else "(no message)"))
+        else:
+            put("battery", soc >= self.cfg.min_soc_start, f"soc {soc:.0f} % (start floor {self.cfg.min_soc_start:g} %)")
+        put("motor temperature", None if mc is None else mc <= self.cfg.max_motor_c,
+            "Unknown" if mc is None else f"max {mc:.0f} C (limit {self.cfg.max_motor_c:g} C)")
+        for c in out:
+            self.ledger.append("preflight_check", **c)
+        return out
+
+    def st1_bringup(self, n: int) -> str:
+        self.step(n, "start", lambda: self.bringup.start())
+        h = self.step(n, "health", self.bringup.health)
+        if not h["ok"]:
+            self.stage(n)["steps"].pop("start", None)
+            self.stage(n)["steps"].pop("health", None)
+            raise StageFailed("bringup unhealthy: " + "; ".join(h["reasons"]))
+        self.step(n, "origin", lambda: (self.establish_origin(), {"origin": self.s["origin"]})[1])
+        self.step(n, "stand", lambda: self.motion(n, "stand", "stand"))
+        return "bringup ok"
+
+    def st2_survey(self, n: int) -> str:
+        heads = P.survey_headings()
+        feats = []
+        for k, h in enumerate(heads):
+            def do(k=k, h=h):
+                self.turn_to(n, f"H{k}", h)
+                pose = self.pose_now()
+                v = self.capture_static(n, f"survey_H{k}")
+                out = {"heading": h, "valid": v["ok"], "pose_odom": list(pose), "segment": v["segment"]}
+                if v["ok"]:
+                    seg = os.path.join(self.sdir, "capture", v["segment"])
+                    gray, _ = self.compute(lambda: S.load_static(seg))
+                    xy = self.compute(lambda: self.cloud_xy_origin(seg, pose))
+                    np.save(os.path.join(seg, "obstacles_xy_origin.npy"), xy.astype(np.float32))
+                    out["image"] = P.image_features(gray) if gray is not None else {}
+                return out
+            feats.append(self.step(n, f"H{k}", do))
+        self.step(n, "return", lambda: (self.turn_to(n, "return", 0.0), {"ok": True})[1])
+
+        def score():
+            xy = [np.load(os.path.join(self.sdir, "capture", f["segment"], "obstacles_xy_origin.npy"))
+                  for f in feats if f["valid"]]
+            obst = np.concatenate(xy) if xy else np.zeros((0, 2))
+            if len(obst) > 20000:
+                obst = obst[np.random.default_rng(0).choice(len(obst), 20000, replace=False)]
+            ranges = P.scan_from_cloud(obst)
+            hf = []
+            for f in feats:
+                d = dict(f.get("image", {}))
+                d.update(P.lidar_features(ranges, f["heading"]))
+                d["free_ahead_m"] = P.range_at(ranges, f["heading"])
+                d["valid"] = f["valid"]
+                hf.append(d)
+            sc = P.score_headings(hf)
+            sc = [s if f["valid"] else 0.0 for s, f in zip(sc, feats)]
+            out = {"headings": heads, "features": hf, "scores": sc, "ranges": ranges.tolist()}
+            os.makedirs(os.path.join(self.sdir, "results", "survey"), exist_ok=True)
+            np.save(os.path.join(self.sdir, "results", "survey", "obstacles_xy.npy"), obst.astype(np.float32))
+            write_json_atomic(os.path.join(self.sdir, "results", "survey", "survey.json"), out)
+            self.ledger.append("survey_scores", scores=sc, free_ahead=[h["free_ahead_m"] for h in hf])
+            return {"valid_headings": sum(f["valid"] for f in feats)}
+        r = self.step(n, "score", lambda: self.compute(score))
+        if r["valid_headings"] < P.N_HEADINGS - 2:
+            raise StageFailed(f"only {r['valid_headings']} of {P.N_HEADINGS} survey headings valid")
+        return f"{r['valid_headings']} headings"
+
+    def st3_latency(self, n: int) -> str:
+        for seq in range(1 + P.LATENCY_EXTRA_SEQUENCES):
+            turns = P.latency_turn_sequence(seq)
+
+            def plan(seq=seq, turns=turns):
+                yaw0 = self.to_origin(self.pose_now())[2]
+                sp = self.split()
+                sp["latency"]["sequences"].append({"seq": seq, "yaw0_origin": yaw0, "turns": turns,
+                                                   "planned_utc": utc()})
+                sp["latency"]["active_sequence"] = seq
+                self.write_split(sp)
+                self.ledger.append("latency_split", seq=seq, turns=[(t["id"], t["split"]) for t in turns])
+                return {"yaw0": yaw0}
+            yaw0 = self.step(n, f"seq{seq}_split", plan)["yaw0"]
+            for t in turns:
+                def do(t=t):
+                    v = None
+                    for attempt in range(self.cfg.capture_retries + 1):
+                        self.turn_to(n, t["id"], yaw0 + t["start_rel_yaw"])   # repeatable pre-pose, not recorded
+                        v = self.capture_moving(n, "yaw", t["id"], lambda: self.motion(n, t["id"], "turn", {"rad": t["rad"]}),
+                                                kind="yaw")
+                        if v["ok"]:
+                            break
+                    return {"segment": v["segment"], "valid": v["ok"], "split": t["split"]}
+                self.step(n, t["id"], do)
+            out = self.step(n, f"seq{seq}_tool", lambda seq=seq: self.tool_with_report(
+                n, f"latency_seq{seq}", self.cfg.latency_cmd + ["--session", self.sdir], "latency", f"seq{seq}"))
+            rc, rep = out["rc"], out["report"]
+            if rc == 0:
+                return f"PASS (sequence {seq})"
+            if rc != 2:
+                raise StageFailed(f"latency tool error rc={rc}")
+            l1 = gate(rep, "L1")
+            if l1 is False and seq < P.LATENCY_EXTRA_SEQUENCES:
+                self.ledger.append("decision", stage=n, what="L1 failed: another turn sequence", seq=seq + 1)
+                continue
+            raise StageFailed(f"latency FAIL (L1={l1}, L2={gate(rep, 'L2')}, fit_lag={rep.get('fit_lag_ms')}, "
+                              f"heldout_lag={rep.get('heldout_lag_ms')})")
+        raise StageFailed("latency: no sequence passed")
+
+    def tool_with_report(self, n: int, name: str, cmd: list, report: str, tag: str) -> dict:
+        """Run a tool, then keep a per-round copy of its report (the tool rewrites report.json each run)."""
+        rc = self.run_tool(n, name, cmd)
+        rep = self._report(report)
+        if rep:
+            write_json_atomic(os.path.join(self.sdir, "results", report, f"report_{tag}.json"), rep)
+        self.ledger.append("tool_report", stage=n, tool=name, rc=rc, report=rep)
+        return {"rc": rc, "report": rep}
+
+    def _report(self, name: str) -> dict:
+        p = os.path.join(self.sdir, "results", name, "report.json")
+        try:
+            with open(p) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def plan_round(self, n: int, sid: str, count: int, round_no: int, weak_axes=None) -> list[dict]:
+        def plan():
+            sv = self.survey()
+            existing, obst = self.viewpoints(), self.obstacles()
+            vps = self.compute(lambda: P.plan_viewpoints(
+                sv["scores"], sv["features"], np.array(sv["ranges"]), count, existing, round_no=round_no,
+                weak_axes=weak_axes, geofence_m=self.cfg.geofence_m, obstacles=obst))
+            self.add_viewpoints(vps)     # split.json first, then any capture
+            self.ledger.append("plan", stage=n, round=round_no, weak_axes=weak_axes,
+                               viewpoints=[v.to_dict() for v in vps])
+            return [v.to_dict() for v in vps]
+        return self.step(n, sid, plan)
+
+    def visit(self, n: int, sid: str, vpd: dict) -> dict:
+        vp = P.Viewpoint(**{k: vpd[k] for k in P.Viewpoint.__dataclass_fields__})
+
+        def do():
+            try:
+                mv = self.capture_moving(n, "scene", f"move_{vp.id}", lambda: (self.go_to(n, vp.id, vp), "ok")[1])
+            except MotionRefused as e:
+                self.mark_viewpoint(vp.id, False)
+                self.ledger.append("viewpoint_unreachable", viewpoint=vp.id, reason=str(e))
+                return {"id": vp.id, "split": vp.split, "valid": False, "reason": f"unreachable: {e}"}
+            pose = self.to_origin(self.pose_now())
+            st = self.capture_static(n, vp.id)
+            self.mark_viewpoint(vp.id, st["ok"], pose)
+            return {"id": vp.id, "split": vp.split, "valid": st["ok"], "moving_valid": mv["ok"],
+                    "pose_origin": list(pose), "reasons": st["reasons"]}
+        return self.step(n, sid, do)
+
+    def st4_viewpoints(self, n: int) -> str:
+        vps = self.plan_round(n, "plan0", P.INITIAL_VIEWPOINTS, 0)
+        res = [self.visit(n, v["id"], v) for v in vps]
+
+        def counts(rs):
+            return (sum(r["valid"] for r in rs if r["split"] == "fit"),
+                    sum(r["valid"] for r in rs if r["split"] == "heldout"))
+        fit, held = counts(res)
+        if held < P.MIN_HELDOUT or fit < P.MIN_HELDOUT:
+            extra = self.plan_round(n, "plan0b", 3 * max(1, P.MIN_HELDOUT - held), 0)
+            res += [self.visit(n, v["id"], v) for v in extra]
+            fit, held = counts(res)
+        if held < P.MIN_HELDOUT or fit < P.MIN_HELDOUT:
+            raise StageFailed(f"valid viewpoints fit={fit} heldout={held} (need {P.MIN_HELDOUT} each)")
+        return f"fit={fit} heldout={held}"
+
+    def st5_calibrate(self, n: int) -> str:
+        for r in range(P.MAX_REPLAN_ROUNDS + 1):
+            out = self.step(n, f"cal{r}", lambda r=r: self.tool_with_report(
+                n, f"calibrate_r{r}", self.cfg.calibrate_cmd + ["--session", self.sdir, "--intrinsics", self.run_file("intrinsics")],
+                "calibrate", f"r{r}"))
+            rc, rep = out["rc"], out["report"]
+            if rc == 0:
+                return "PASS"
+            if rc == 2:
+                raise StageFailed(f"calibration FAIL (bars not met; no tuning retry): {summary(rep)}")
+            if rc != 4:
+                raise StageFailed(f"calibrate tool error rc={rc}")
+            weak = rep.get("weak_axes") or []
+            if r == P.MAX_REPLAN_ROUNDS:
+                raise StageFailed(f"FAIL: insufficient data after {P.MAX_REPLAN_ROUNDS} re-plan rounds (weak axes {weak})")
+            self.ledger.append("decision", stage=n, what="INSUFFICIENT: re-plan toward weak axes", round=r + 1,
+                               weak_axes=weak)
+            vps = self.plan_round(n, f"plan_r{r + 1}", P.MAX_VIEWS_PER_ROUND, r + 1, weak)
+            for v in vps:
+                self.visit(n, f"r{r + 1}_{v['id']}", v)
+        raise StageFailed("unreachable")
+
+    def st6_evaluate(self, n: int) -> str:
+        def ev():
+            if self.cfg.evaluate_cmd:
+                rc = self.run_tool(n, "evaluate", self.cfg.evaluate_cmd + ["--session", self.sdir])
+                rep = self._report("evaluate")
+                return {"rc": rc, "verdict": rep.get("verdict")}
+            cal = self._report("calibrate")
+            out = {"claim": "geometric consistency (held-out viewpoints of this session)",
+                   "absolute_accuracy": "not measurable without external ground truth",
+                   "calibrate_verdict": cal.get("verdict"),
+                   "heldout": {k: cal.get(k) for k in ("H1", "H2", "H3") if k in cal},
+                   "r1_e1_rotation_diff_deg": cal.get("r1_e1_rotation_diff_deg"),
+                   "pole_candidate_diff": cal.get("pole_candidate_diff"),
+                   "latency": self._report("latency") or None}
+            out["verdict"] = "PASS" if str(cal.get("verdict", "")).upper() == "PASS" else "FAIL"
+            os.makedirs(os.path.join(self.sdir, "results", "evaluate"), exist_ok=True)
+            write_json_atomic(os.path.join(self.sdir, "results", "evaluate", "report.json"), out)
+            return {"rc": 0 if out["verdict"] == "PASS" else 2, "verdict": out["verdict"]}
+        r = self.step(n, "evaluate", ev)
+        if r["rc"] != 0:
+            raise StageFailed(f"evaluation {r.get('verdict')} (rc {r['rc']})")
+        return "PASS"
+
+    def st7_clockab(self, n: int) -> str:
+        """Registered NVDEC/VIC A/B, procedure unchanged: relay + camera + depth only, robot still.
+
+        The primitive_server/safety layer is stopped first (robot keeps its posture, nothing can move it),
+        and the MOSAIC relay runs standalone: exactly one relay, no go2_localization.
+        """
+        cfg = self.step(n, "config", lambda: {"rc": self.run_tool(n, "clockab_config", self.cfg.clockab_config_cmd)})
+        if cfg["rc"] != 0:
+            raise StageFailed(f"could not switch to the registered clockab configuration (rc {cfg['rc']})")
+
+        def check():
+            pubs = self.tx.publisher_count(self.cfg.odom_topic)
+            tf = self.tx.tf_ok("odom", "base_link")
+            return {"odom_publishers": pubs, "tf_odom_base_link": tf}
+        c = self.step(n, "config_check", check)
+        if c["odom_publishers"] != 1:
+            raise StageFailed(f"{c['odom_publishers']} /odom publishers (exactly one relay required)")
+        def run_ab():
+            while self.probe.pids_matching("clockab_run"):   # a clockab left by a killed runner: let it end
+                self.ledger.append("clockab_wait", why="an earlier clockab_run is still running; never two at once")
+                self.tick(5.0)
+            return {"rc": self.run_tool(n, "clockab", self.cfg.clockab_cmd + [self.cfg.commit])}
+        rc = self.step(n, "run", run_ab)["rc"]
+        log = os.path.join(self.sdir, "logs", "clockab.log")
+        m = None
+        if os.path.exists(log):
+            with open(log) as f:
+                m = re.findall(r"clockab: done \(analysis exit (\d+)", f.read())
+        if rc != 0 or not m:
+            raise StageFailed(f"clockab did not finish (rc {rc})")
+        if int(m[-1]) != 0:
+            raise StageFailed(f"clockab analysis exit {m[-1]} (INVALID run)")
+        return "done (analysis exit 0)"
+
+    def st_late(self, n: int) -> str:
+        raise StageFailed("not implemented")   # stub: never reached unless enabled and stage 6 passed
+
+    # ================================================================ main loop
+    def needs_met(self, n: int) -> tuple[bool, str]:
+        unmet = [d for d in STAGES[n][1] if self.stage(d)["status"] != "passed"]
+        return (not unmet, ", ".join(f"{d} ({STAGES[d][0]}: {self.stage(d)['status']})" for d in unmet))
+
+    def run(self, resume: bool = False) -> int:
+        fn = {0: self.st0_preflight, 1: self.st1_bringup, 2: self.st2_survey, 3: self.st3_latency,
+              4: self.st4_viewpoints, 5: self.st5_calibrate, 6: self.st6_evaluate, 7: self.st7_clockab}
+        dry = self.s.get("dry_run", False)
+        if resume:
+            self.reap_orphans()
+            checks = self.preflight_checks()
+            fails = [c for c in checks if c["result"] == "FAIL"]
+            if fails:
+                self.ledger.append("resume_refused", fails=fails)
+                return 3
+        ensured = False
+        if not dry:
+            self.tx.start_heartbeat(lambda: self.last_tick, self.s["session"])
+        try:
+            for n in self.s["stages_selected"]:
+                st = self.stage(n)
+                if st["status"] in DONE:
+                    continue
+                name = STAGES[n][0]
+                if n in LATE_STAGES:
+                    ok, why = self.needs_met(n)
+                    reason = ("prerequisite not met: stages 8-10 are disabled until stage 6 has passed on the real "
+                              "robot and --enable-late-stages is given" if not self.cfg.enable_late_stages
+                              else f"prerequisite not met: {why}")
+                    if not (self.cfg.enable_late_stages and ok):
+                        self.finish(n, "skipped", reason)
+                        continue
+                if dry and n != 0:
+                    self.finish(n, "skipped", f"dry-run: would run {name} with budget {STAGES[n][3]}")
+                    continue
+                ok, why = self.needs_met(n)
+                if not ok:
+                    self.finish(n, "skipped", f"prerequisite not met: {why}")
+                    continue
+                if resume and not ensured and n not in (0, 1, 7) and 1 in self._deps(n):
+                    ensured = True
+                    self.ensure_bringup()
+                self.run_stage(n, fn.get(n, self.st_late))
+        finally:
+            self.tx.stop_heartbeat()
+        self.s["state"] = "DONE"
+        self.save()
+        summ = {k: {"name": v["name"], "status": v["status"], "reason": v["reason"]} for k, v in self.s["stages"].items()}
+        write_json_atomic(os.path.join(self.sdir, "results", "summary.json"), summ)
+        self.ledger.append("session_end", stages=summ)
+        return 0
+
+    def reap_orphans(self) -> None:
+        """Recorders of this session left running by a killed runner: end them cleanly (SIGINT)."""
+        import signal as sg
+        for pid in self.probe.pids_matching(os.path.join(self.sdir, "capture")):
+            try:
+                os.kill(pid, sg.SIGINT)
+                self.ledger.append("orphan_recorder_stopped", pid=pid)
+            except OSError:
+                pass
+        self.tick(1.0 if self.probe.pids_matching(os.path.join(self.sdir, "capture")) else 0.0)
+
+    def _deps(self, n: int) -> set:
+        out, todo = set(), list(STAGES[n][1])
+        while todo:
+            d = todo.pop()
+            if d not in out:
+                out.add(d)
+                todo += STAGES[d][1]
+        return out
+
+    def ensure_bringup(self) -> None:
+        """After a resume our processes may be gone (Orin reboot): check, restart once, re-establish origin."""
+        h = self.bringup.health()
+        if not h["ok"]:
+            self.ledger.append("bringup_restart", reasons=h["reasons"])
+            self.bringup.start()
+            h = self.bringup.health()
+            if not h["ok"]:
+                raise StageFailed("bringup unhealthy on resume: " + "; ".join(h["reasons"]))
+        self.establish_origin()
+
+    def run_stage(self, n: int, fn) -> None:
+        st = self.stage(n)
+        b = STAGES[n][3]
+        while True:
+            st["status"] = "running"
+            st["attempts"] += 1
+            self._stage_t0 = time.monotonic()
+            self.save()
+            self.ledger.append("stage_start", stage=n, name=STAGES[n][0], attempt=st["attempts"], budget=b)
+            try:
+                msg = fn(n)
+                self._acc(st)
+                self.finish(n, "passed", msg)
+                return
+            except (StageFailed, MotionRefused) as e:
+                self._acc(st)
+                st["running_step"] = None
+                if isinstance(e, MotionRefused) or st["attempts"] >= b["attempts"] or "budget" in str(e) \
+                        or "FAIL" in str(e) or "safety" in str(e) or "locked" in str(e):
+                    self.finish(n, "failed", str(e))
+                    return
+                self.ledger.append("stage_retry", stage=n, reason=str(e))
+            except Exception as e:  # noqa: BLE001 - a crash in one stage must not end the session
+                self._acc(st)
+                st["running_step"] = None
+                import traceback
+                self.ledger.append("stage_error", stage=n, traceback=traceback.format_exc()[-3000:])
+                self.finish(n, "failed", f"error: {type(e).__name__}: {e}")
+                return
+
+    def _acc(self, st: dict) -> None:
+        st["wall_s"] = round(st["wall_s"] + time.monotonic() - self._stage_t0, 2)
+
+    def finish(self, n: int, status: str, reason: str) -> None:
+        st = self.stage(n)
+        st["status"], st["reason"] = status, reason
+        self.save()
+        self.ledger.append("stage_end", stage=n, name=STAGES[n][0], status=status, reason=reason,
+                           attempts=st["attempts"], motions=st["motions"], wall_s=st["wall_s"])
+
+
+def gate(rep: dict, key: str):
+    """Assumed latency report shape: {"gates": {"L1": {"pass": bool}, ...}} or {"L1": bool|{"pass": bool}}."""
+    for src in (rep.get("gates", {}), rep):
+        v = src.get(key) if isinstance(src, dict) else None
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, dict) and isinstance(v.get("pass"), bool):
+            return v["pass"]
+    return None
+
+
+def summary(rep: dict) -> str:
+    return json.dumps({k: rep.get(k) for k in ("verdict", "H1", "H2", "H3", "weak_axes") if k in rep})[:400]
+
+
+class ProcBringup:
+    """Real bringup through jetson_lab.sh (GSN_RUN = session folder, so logs/pids live there)."""
+
+    def __init__(self, runner: Runner):
+        self.r = runner
+
+    def start(self) -> dict:
+        rc = self.r.run_tool(1, "bringup", self.r.cfg.bringup_cmd)
+        if rc != 0:
+            raise StageFailed(f"bringup command rc={rc} (logs/bringup.log)")
+        return {"rc": rc, "intrinsics": self.r.run_file("intrinsics"), "extrinsics": self.r.run_file("extrinsics")}
+
+    def ours_alive(self) -> bool:
+        p = os.path.join(self.r.sdir, "pids", "safety")
+        try:
+            return self.r.probe.pid_alive(int(open(p).read().strip()))
+        except (OSError, ValueError):
+            return False
+
+    def health(self) -> dict:
+        c = self.r.cfg
+        rates = self.r.tx.topic_rates([c.camera_topic, c.cloud_topic, c.odom_topic, c.depth_topic], c.rate_window_s)
+        reasons = [f"{t} {r:.1f} Hz" for t, r in rates.items() if r < 1.0]
+        pubs = self.r.tx.publisher_count(c.odom_topic)
+        if pubs != 1:
+            reasons.append(f"{pubs} /odom publishers (exactly one relay)")
+        tf = self.r.tx.tf_ok("odom", "base_link")
+        if tf is False:
+            reasons.append("no TF odom->base_link (lidar_depth_node needs it)")
+        out = {"ok": not reasons, "reasons": reasons, "rates": rates, "odom_publishers": pubs, "tf_odom_base_link": tf}
+        self.r.ledger.append("bringup_health", **out)
+        return out
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", default=os.path.expanduser("~/gsn_lab/sessions"))
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--session", help="new session id (default: UTC now)")
+    g.add_argument("--resume", help="resume this session id")
+    ap.add_argument("--stages", help="e.g. 0-7 or 0,1,3 (new sessions only)")
+    ap.add_argument("--dry-run", action="store_true", help="preflight only (read-only); later stages listed, not run")
+    ap.add_argument("--config", help="JSON overrides for Config")
+    ap.add_argument("--enable-late-stages", action="store_true", help="stages 8-10 (also need stage 6 passed)")
+    ap.add_argument("--commit", default=None)
+    ap.add_argument("--transport", choices=["ros", "fake"], default="ros")
+    ap.add_argument("--fake-world", help="fake transport world file (tests / desk rehearsal)")
+    a = ap.parse_args(argv)
+    cfg = Config.load(a.config, commit=a.commit, enable_late_stages=a.enable_late_stages or None)
+    sid = a.resume or a.session or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    sdir = os.path.join(os.path.expanduser(a.root), sid)
+    if a.resume and not os.path.exists(os.path.join(sdir, "session.json")):
+        print(f"no session {sdir}", file=sys.stderr)
+        return 2
+    if not a.resume and os.path.exists(os.path.join(sdir, "session.json")):
+        print(f"session {sid} exists: use --resume", file=sys.stderr)
+        return 2
+    os.makedirs(sdir, exist_ok=True)
+    pidf = os.path.join(sdir, "runner.pid")
+    probe = SystemProbe()
+    if os.path.exists(pidf):
+        try:
+            old = int(open(pidf).read().strip())
+            if old != os.getpid() and probe.pid_alive(old):
+                print(f"runner already running for {sid} (pid {old})", file=sys.stderr)
+                return 4
+        except ValueError:
+            pass
+    with open(pidf, "w") as f:
+        f.write(str(os.getpid()))
+    if a.transport == "fake":
+        from fakes import FakeTransport, FakeProbe, FakeBringup
+        tx = FakeTransport(a.fake_world)
+        probe = FakeProbe(a.fake_world)
+        runner = Runner(sdir, cfg, tx, probe)
+        runner.bringup = FakeBringup(runner, a.fake_world)
+    else:
+        from transport import RosTransport
+        tx = RosTransport(odom_topic=cfg.odom_topic)
+        runner = Runner(sdir, cfg, tx, probe)
+    print(f"autolab session {sid} in {sdir}", flush=True)
+    try:
+        if a.resume:
+            runner.load_session()
+            if a.enable_late_stages:
+                runner.cfg.enable_late_stages = True
+        else:
+            runner.new_session(sid, parse_stages(a.stages), a.dry_run)
+        rc = runner.run(resume=bool(a.resume))
+    finally:
+        tx.close()
+    print(f"autolab session {sid}: {'done' if rc == 0 else f'stopped rc={rc}'}", flush=True)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
