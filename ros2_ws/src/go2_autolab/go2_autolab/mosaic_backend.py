@@ -1,0 +1,104 @@
+"""The real motion backend: the installed MOSAIC Go2Robot and its guardian lease, unmodified.
+
+Wiring mirrors mosaic_node's tool-agent setup (mosaic_ros/system_runtime.py, cand/1207
+a93bdec05, lines 262-358) minus everything language-, perception- and Nav2-related:
+  - Supervision(node, SupervisionConfig(required=True))       mosaic_ros/supervision.py
+  - make_go2_robot(node, cfg, per=None, speak=False)          adapters/go2_primitives.py:416
+  - sup.logic.renewal_check = go2_renewal_check(robot, ...)    system_runtime.py:352-357
+  - sup.logic.stopped_check = robot.motions_settled           system_runtime.py:358
+and the lease protocol of SupervisedSkill (agent_runtime.py:209-358): authority gate, arm,
+poll with beats, cancel with 'supervision: <why>' on a supervision problem, release only via
+release_when_settled. Nothing here publishes a velocity; Go2Robot does, on its qualified loop.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+
+def _dry(v) -> Optional[bool]:
+    return {'true': True, 'false': False}.get(str(v).strip().lower())
+
+
+class MosaicBackend:
+    def __init__(self, node, expect_dry_run='any', turn_fallback: bool = False,
+                 cancel_confirm_s: float = 2.0) -> None:
+        # imported here: the MOSAIC install is a runtime dependency (overlay underneath)
+        from mosaic_ros.adapters.go2_primitives import make_go2_robot
+        from mosaic_ros.adapters.go2_primitives_logic import Go2Config
+        from mosaic_ros.agent_runtime import POSTURE_CANCEL_CONFIRM_S, release_when_settled
+        from mosaic_ros.lease_renewal import RenewalConfig, go2_renewal_check
+        from mosaic_ros.supervision import Supervision
+        from mosaic_ros.supervision_logic import SupervisionConfig
+
+        self._release_when_settled = release_when_settled
+        self._posture_confirm_s = POSTURE_CANCEL_CONFIRM_S
+        self.cancel_confirm_s = float(cancel_confirm_s)
+        self.turn_fallback = bool(turn_fallback)
+        log = node.get_logger()
+        self.sup = Supervision(node, SupervisionConfig(required=True))
+        # mosaic_node's defaults (mosaic_node.py:728-830) and the MOSAIC launch's
+        # grounded_scan values: LiDAR obstacle stop on, wall stop on, no person detector
+        # (none runs here), motion-authority attestation required.
+        cfg = Go2Config(walk_vx=0.5, walk_fast=False, turn_fallback=self.turn_fallback,
+                        step_first=False, clearance_m=0.6, obstacle_stop=True,
+                        obstacle_clearance_m=None, wall_stop=True, wall_stop_m=0.66,
+                        expect_dry_run=_dry(expect_dry_run), require_motion_authority=True,
+                        person_detector=False)
+        self.robot = make_go2_robot(node, cfg, per=None, speak=False)
+        self.sup.logic.renewal_check = go2_renewal_check(
+            self.robot, self.sup.cfg.liveness_s,
+            RenewalConfig(runner_beat_s=None, scan_max_age_s=1.0, posture_max_age_s=1.0))
+        self.sup.logic.stopped_check = self.robot.motions_settled
+        self.sup.logic.on_renewal_withheld = lambda why: log.warning(f'lease withheld: {why}')
+        log.info('MosaicBackend: Go2Robot + Supervision constructed (no mosaic_node)')
+
+    # -- Backend protocol --
+
+    def motion_block(self) -> Optional[str]:
+        r = self.robot
+        with r.lock:
+            why = r._safety_stop_reason()
+        return why or r.authority_violation()
+
+    def arm(self, req_id: str, kind: str) -> Optional[str]:
+        return self.sup.arm(f'autolab-{req_id}', f'autolab_{kind}')
+
+    def start(self, kind: str, args: dict):
+        r = self.robot
+        if kind == 'turn':
+            # fallback False: the plain closed-loop cmd_rotate turn, no step-out walk inside it
+            return r.start_turn(args['rad'], fallback=self.turn_fallback)
+        if kind == 'walk':
+            return r.start_walk(args['m'])
+        if kind == 'backup':
+            return r.start_backup(args['m'])
+        if kind == 'stand':
+            return r.start_stand()
+        if kind == 'sit':
+            return r.start_sit()
+        if kind == 'nav_goal':
+            raise RuntimeError('nav_goal: no qualified Nav2 path is wired in autolab_safety')
+        raise ValueError(kind)
+
+    def beat(self) -> None:
+        self.sup.beat()
+
+    def supervision_problem(self) -> Optional[str]:
+        return self.sup.check()
+
+    def safety_stop(self, since: float) -> Optional[str]:
+        r = self.robot
+        with r.lock:
+            return r._safety_stop_reason(since=since)
+
+    def release(self, handle, kind: str) -> None:
+        settled = None if handle is None else getattr(handle, 'settled', None)
+        confirm = self._posture_confirm_s if kind in ('sit', 'stand') else self.cancel_confirm_s
+        self._release_when_settled(self.sup, settled, f'autolab_{kind}', confirm)
+
+    def shutdown(self) -> None:
+        try:
+            self.robot.shutdown_stop()  # zero + e-stop latch if moving; never sits
+        finally:
+            self.sup.release()

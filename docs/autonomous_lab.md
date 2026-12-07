@@ -77,6 +77,27 @@ On e-stop, guardian fire, shield stop or lease loss, the active primitive ends
 with `ok: false`, and the runner moves to `PAUSED_SAFETY`. It does not resume
 motion until the stop clears, and it never clears an e-stop itself.
 
+Implementation (`ros2_ws/src/go2_autolab`, 2026-12-07, desk-tested only):
+
+- The server builds `Go2Robot` with MOSAIC's own `make_go2_robot` and a `Supervision` lease
+  (wired as `mosaic_ros/system_runtime.py` does for the tool agent) and follows
+  `SupervisedSkill`'s lease protocol. Turns are the plain closed-loop `cmd_rotate` turn
+  (`turn_fallback` false: no step-out walk inside a turn).
+- Geofence applies to `walk`, `backup` and `nav_goal`; `turn`, `stand`, `sit`, `hold` are in
+  place. Origin: `geofence_origin` param, else the `/odom` pose at the first request;
+  `~/reset_geofence_origin` (Trigger) re-sets it (resume after an odometry reset).
+- Rejections answer on the result topic with `ok: false`, `reason: "rejected: ..."`. Results
+  also carry `kind`, `safety` (the stop that ended it, or null) and `mosaic` (the raw
+  `Go2Robot` result). A walk that Go2Robot ends at its own obstacle clearance keeps MOSAIC's
+  `ok: true` (`reason: obstacle_clearance`, `walked_m` short); shield, e-stop, guardian and
+  lease stops are always `ok: false`.
+- Status JSON at 2 Hz on `/gsn/autolab/primitive_status` (busy, active id, `motion_block`,
+  last safety stop, geofence, heartbeat age, odom). The runner enters and leaves
+  `PAUSED_SAFETY` from `motion_block`.
+- `nav_goal` is validated and geofenced but has no qualified Nav2 path yet (Go2Navigator needs
+  MOSAIC's Nav2 setup): with `enable_nav_goal` true it ends `ok: false` with a backend error.
+- `autolab_safety.launch.py` also starts `mosaic_posture`: `Go2Robot` needs `/mosaic/posture`.
+
 ## Session stages
 
 Each stage has preconditions, a budget (attempts, motions, wall time), an
