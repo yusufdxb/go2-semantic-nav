@@ -82,6 +82,10 @@ def read_split(session: Path) -> dict[str, str]:
     with open(Path(session) / "split.json", encoding="utf-8") as f:
         data = json.load(f)
     data = data.get("viewpoints", data)
+    if isinstance(data, list):
+        # runner layout (scripts/autolab): [{"static_segment", "split", "valid", ...}]; a viewpoint the
+        # runner marked invalid (unreachable, bad data) is left out of both sets, never relabelled.
+        data = {str(v["static_segment"]): v["split"] for v in data if v.get("valid") is not False}
     out = {}
     for name, label in data.items():
         if label not in ("fit", "heldout"):
@@ -96,7 +100,8 @@ def names_with(split: dict[str, str], label: str) -> list[str]:
 
 def moving_segments(session: Path) -> list[str]:
     cap = Path(session) / "capture"
-    return sorted(p.name for p in cap.glob("move_*") if (p / "meta.yaml").exists())
+    found = list(cap.glob("move_*")) + list(cap.glob("scene_move_*"))   # runner records scene --name move_V07
+    return sorted(p.name for p in found if (p / "meta.yaml").exists())
 
 
 def write_json(path: Path, data: dict) -> None:

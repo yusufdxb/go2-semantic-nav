@@ -106,13 +106,18 @@ def main(argv=None) -> int:
     ap.add_argument("--session", required=True)
     ap.add_argument("--intrinsics", default="")
     ap.add_argument("--prefix", default="yaw_t")
+    ap.add_argument("--segments", nargs="*", default=None,
+                    help="explicit turn segment names in turn order (overrides --prefix); odd = fit, even = heldout")
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
     session = Path(args.session)
     capture = session / "capture"
     cam = cio.load_camera_model(args.intrinsics) if args.intrinsics else None
     out = Path(args.out) if args.out else session / "results" / "latency" / "report.json"
-    names = [f"{args.prefix}{i}" for i in range(1, cm.N_LATENCY_TURNS + 1)]
+    names = list(args.segments) if args.segments else [f"{args.prefix}{i}" for i in range(1, cm.N_LATENCY_TURNS + 1)]
+    if len(names) != cm.N_LATENCY_TURNS:
+        print(f"[latency_split] need {cm.N_LATENCY_TURNS} turn segments, got {len(names)}", file=sys.stderr)
+        return 64
     missing = [n for n in names if not (capture / n / "meta.yaml").exists()]
     rep = {"claim": "consistency: the lag fitted on fit turns predicts the lag on held-out turns",
            "absolute_accuracy": cm.ABSOLUTE_ACCURACY, "prefix": args.prefix,

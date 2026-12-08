@@ -22,7 +22,9 @@ LATENCY_TURNS = 8              # one latency sequence
 LATENCY_TURN_RAD = 0.6         # +-0.6 rad, alternating, starting positive
 LATENCY_EXTRA_SEQUENCES = 2    # L1 failure allows up to 2 more sequences
 MIN_HELDOUT = 3                # at least 3 heldout viewpoints
-INITIAL_VIEWPOINTS = 9         # first round: indices 2, 5, 8 are heldout -> exactly MIN_HELDOUT
+INITIAL_VIEWPOINTS = 36        # first round: 24 fit + 12 heldout. Not fixed by the pre-registration; set
+                               # 2026-12-07 before any session data because synthetic H3 needed ~25-35 fit views
+                               # (docs/dev_notes_targetless.md); 9 would exhaust the re-plan budget on H3 alone.
 MAX_REPLAN_ROUNDS = 3          # insufficient data: up to 3 more rounds
 MAX_VIEWS_PER_ROUND = 6        # each adds at most 6 viewpoints
 # Latency segment naming (assumed contract with scripts/calib/targetless/latency_split.py):

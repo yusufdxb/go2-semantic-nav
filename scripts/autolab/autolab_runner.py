@@ -719,7 +719,8 @@ class Runner:
                     return {"segment": v["segment"], "valid": v["ok"], "split": t["split"]}
                 self.step(n, t["id"], do)
             out = self.step(n, f"seq{seq}_tool", lambda seq=seq: self.tool_with_report(
-                n, f"latency_seq{seq}", self.cfg.latency_cmd + ["--session", self.sdir], "latency", f"seq{seq}"))
+                n, f"latency_seq{seq}", self.cfg.latency_cmd + ["--session", self.sdir, "--intrinsics", self.run_file("intrinsics"),
+                                  "--segments"] + [t["segment"] for t in turns], "latency", f"seq{seq}"))
             rc, rep = out["rc"], out["report"]
             if rc == 0:
                 return f"PASS (sequence {seq})"
@@ -799,7 +800,8 @@ class Runner:
     def st5_calibrate(self, n: int) -> str:
         for r in range(P.MAX_REPLAN_ROUNDS + 1):
             out = self.step(n, f"cal{r}", lambda r=r: self.tool_with_report(
-                n, f"calibrate_r{r}", self.cfg.calibrate_cmd + ["--session", self.sdir, "--intrinsics", self.run_file("intrinsics")],
+                n, f"calibrate_r{r}", self.cfg.calibrate_cmd + ["--session", self.sdir, "--intrinsics", self.run_file("intrinsics")]
+                + (["--final"] if r == P.MAX_REPLAN_ROUNDS else []),
                 "calibrate", f"r{r}"))
             rc, rep = out["rc"], out["report"]
             if rc == 0:
@@ -847,6 +849,11 @@ class Runner:
         The primitive_server/safety layer is stopped first (robot keeps its posture, nothing can move it),
         and the MOSAIC relay runs standalone: exactly one relay, no go2_localization.
         """
+        # Sit first: once the safety layer stops, nothing supervises the posture, so the robot spends the
+        # ~10 min A/B lying down (still a static view; the registration asks for robot still).
+        sat = self.step(n, "sit", lambda: self.motion(n, "clockab_sit", "sit"))
+        if not sat.get("ok"):
+            raise StageFailed(f"could not sit before clockab: {sat.get('reason')}")
         cfg = self.step(n, "config", lambda: {"rc": self.run_tool(n, "clockab_config", self.cfg.clockab_config_cmd)})
         if cfg["rc"] != 0:
             raise StageFailed(f"could not switch to the registered clockab configuration (rc {cfg['rc']})")

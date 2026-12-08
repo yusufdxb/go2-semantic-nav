@@ -19,9 +19,9 @@ def test_registered_constants_pinned():
 
 
 def test_split_rule_every_third_from_second():
-    labels = [P.split_label(i) for i in range(1, 13)]
-    assert [i for i, l in enumerate(labels, 1) if l == "heldout"] == [2, 5, 8, 11]
-    assert sum(l == "heldout" for l in labels[: P.INITIAL_VIEWPOINTS]) == P.MIN_HELDOUT
+    labels = [P.split_label(i) for i in range(1, P.INITIAL_VIEWPOINTS + 1)]
+    assert [i for i, l in enumerate(labels, 1) if l == "heldout"] [:4] == [2, 5, 8, 11]
+    assert sum(l == "heldout" for l in labels[: P.INITIAL_VIEWPOINTS]) == P.INITIAL_VIEWPOINTS // 3 >= P.MIN_HELDOUT
     with pytest.raises(ValueError):
         P.split_label(0)
 

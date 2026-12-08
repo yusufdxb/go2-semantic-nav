@@ -99,7 +99,7 @@ def test_happy_path(env):
     r = env.runner()
     assert r.run() == 0
     st = statuses(r)
-    assert all(st[n] == "passed" for n in range(0, 8)), r.s["stages"]
+    assert all(st[n] == "passed" for n in range(0, 8)), "; ".join(f"{k}={v['status']}:{v['reason'][:120]}" for k, v in sorted(r.s["stages"].items(), key=lambda kv: int(kv[0])) if k in "34567")
     assert all(st[n] == "skipped" for n in (8, 9, 10))
     assert "disabled" in r.stage(8)["reason"]
     check_heldout_never_fitted(r)
