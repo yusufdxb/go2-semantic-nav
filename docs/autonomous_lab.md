@@ -68,11 +68,15 @@ Kinds and hard limits, enforced again inside the server:
 Result, `std_msgs/String` JSON on `/gsn/autolab/primitive_result`:
 `{"id", "ok", "reason", "turned_rad"|"walked_m", "seconds", "odom_start", "odom_end"}`.
 
-Server-side guards: a runner heartbeat on `/gsn/autolab/heartbeat` (2 Hz). If
-it is older than 1.5 s, the server cancels the active primitive and releases
-the lease. Geofence: the session start pose is the origin, and the server
-refuses any request whose predicted end lies more than `geofence_m` (default
-2.5 m) from it. One request at a time; a second one while busy is rejected.
+Server-side guards: a runner heartbeat on `/gsn/autolab/heartbeat` (2 Hz,
+JSON naming the session). If it is older than 1.5 s, the server cancels the
+active primitive and releases the lease; heartbeats from any other session keep
+nothing alive. Geofence: the runner publishes the session start pose on
+`/gsn/autolab/geofence_origin` (reliable, transient local) at bringup and on
+every resume. Until an origin arrives, and after any odometry discontinuity
+(jump over 0.3 m or 0.3 rad, frame change, stamps going back), the server
+refuses translating requests. It refuses any request whose predicted end lies
+more than `geofence_m` (default 2.5 m) from the origin. One request at a time; a second one while busy is rejected.
 On e-stop, guardian fire, shield stop or lease loss, the active primitive ends
 with `ok: false`, and the runner moves to `PAUSED_SAFETY`. It does not resume
 motion until the stop clears, and it never clears an e-stop itself.
@@ -84,8 +88,13 @@ Implementation (`ros2_ws/src/go2_autolab`, 2026-12-07, desk-tested only):
   `SupervisedSkill`'s lease protocol. Turns are the plain closed-loop `cmd_rotate` turn
   (`turn_fallback` false: no step-out walk inside a turn).
 - Geofence applies to `walk`, `backup` and `nav_goal`; `turn`, `stand`, `sit`, `hold` are in
-  place. Origin: `geofence_origin` param, else the `/odom` pose at the first request;
-  `~/reset_geofence_origin` (Trigger) re-sets it (resume after an odometry reset).
+  place. Origin only from the runner's origin topic (no implicit first-pose origin).
+- The posture guard and lease beating during `start` mirror `mosaic_node` and `SupervisedSkill`:
+  a fall or unsafe posture mid-primitive cancels it (`posture_unsafe`, e-stop latched).
+- Motion mode is explicit: `run_lab.sh autonomous` runs `--motion live` (bridge `dry_run:=false`);
+  bringup checks the bridge's reported `dry_run` and fails on a mismatch.
+- The bridge starts with its e-stop latch set: the operator releases it once with L1 + Start.
+  Nothing in this stack ever clears it.
 - Rejections answer on the result topic with `ok: false`, `reason: "rejected: ..."`. Results
   also carry `kind`, `safety` (the stop that ended it, or null) and `mosaic` (the raw
   `Go2Robot` result). A walk that Go2Robot ends at its own obstacle clearance keeps MOSAIC's
@@ -135,7 +144,7 @@ Stages 8 to 10 stay disabled until 6 has passed on the real robot.
 ## Resume
 
 `session.json` is written atomically after every step. A restarted runner
-reads it, re-runs preflight, re-establishes the start pose (odometry origin is
-kept; if odometry was reset the geofence origin becomes the current pose and
-this is logged), and continues the first unfinished step. A step that was
+reads it, re-runs preflight, republishes the session origin (never moved; if
+odometry was reset or jumped, translations are refused for the rest of the
+session, stages that need them fail with that reason, and it is logged), and continues the first unfinished step. A step that was
 running when the runner died is repeated, not assumed done.
