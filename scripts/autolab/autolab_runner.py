@@ -70,8 +70,9 @@ RESULT_CANCEL_S = 6.0                # server: deadline, then cancel (<= 6 s), t
 RESULT_RELEASE_S = 6.0
 RESULT_MARGIN_S = 3.0
 DONE = ("passed", "failed", "skipped")
-RELOCATE_OPEN_M = 1.5        # a survey heading counts as open with this much free range ahead
-RELOCATE_MIN_OPEN = 5        # fewer open headings than this (of 8) = cramped start: relocate once
+RELOCATE_OPEN_M = 2.5        # a survey heading counts as open with this much free range ahead
+RELOCATE_MIN_OPEN = 8        # relocate unless all 8 headings are open (live 20261208T013058Z: 6 of 8 >= 1.5 m
+                             # still left 6 of 7 viewpoints unreachable; hidden low clutter stopped the walks)
 RELOCATE_MAX_M = 2.0         # at most this far (inside the 2.5 m geofence of the first origin)
 RELOCATE_STANDOFF_M = 1.2    # stop this short of the first LiDAR return along the corridor
 SAFETY_REFUSAL = re.compile(r"geofence|limit|busy|invalid|reject|unknown kind|not enabled", re.I)
@@ -554,7 +555,10 @@ class Runner:
                 return
             for r in reqs:
                 try:
-                    self.motion(st_n, step, r["kind"], r["args"])
+                    res = self.motion(st_n, step, r["kind"], r["args"])
+                    if (r["kind"] == "walk" and res.get("reason") == "wall_stop"
+                            and float(res.get("walked_m") or 0.0) < 0.05):
+                        raise ObstacleBlocked(f"wall_stop: walk toward {vp.id} did not move")
                 except ObstacleBlocked as e:
                     if self.s.get("translation_locked") or getattr(self, "_backed_off", None) == (step, vp.id):
                         raise MotionRefused(f"{vp.id}: {e} (already backed away once)") from e

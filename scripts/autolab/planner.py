@@ -35,9 +35,13 @@ LATENCY_SEGMENT_FMT = "yaw_T{:02d}"
 TURN_MAX_RAD = math.pi / 2
 WALK_MIN_M = 0.10
 WALK_MAX_M = 1.0
+# Arrival tolerance for a viewpoint position. The qualified walk overshoots short requests (live session
+# 20261208T013058Z: 0.10 m asked -> 0.18 m walked, 0.16 -> 0.26), so a tighter tolerance chases the target
+# with tiny walks and never arrives. The viewpoint's real pose is recorded, so exactness is not needed.
+ARRIVE_M = 0.30
 GEOFENCE_M = 2.5
 GEOFENCE_MARGIN_M = 0.5        # plan inside geofence - margin so odometry error never hits the fence
-CLEARANCE_M = 0.6              # free space kept around the planned path and viewpoint
+CLEARANCE_M = 0.9              # free space kept around the planned path and viewpoint (0.6 walked into hidden gaps live)
 MIN_VIEW_DIST_M = 0.6          # camera never planned closer than this to the target surface
 
 WEAK_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
@@ -341,7 +345,7 @@ def legs_to(pose: tuple[float, float, float], vp: Viewpoint, obstacles: np.ndarr
     reqs: list[dict] = []
     for wx, wy in waypoints:
         d = math.hypot(wx - x, wy - y)
-        if d >= WALK_MIN_M:
+        if d >= ARRIVE_M:
             heading = math.atan2(wy - y, wx - x)
             reqs += [{"kind": "turn", "args": {"rad": q4(t)}} for t in turn_chunks(heading - yaw)]
             reqs += [{"kind": "walk", "args": {"m": q4(m)}} for m in walk_chunks(d)]

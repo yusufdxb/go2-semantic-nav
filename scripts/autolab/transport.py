@@ -205,7 +205,7 @@ class RosTransport(Transport):
         self.tf_listener = TransformListener(self.tf_buf, n, spin_thread=False)
         self.exe = MultiThreadedExecutor(num_threads=3)
         self.exe.add_node(n)
-        self.spin = threading.Thread(target=self.exe.spin, daemon=True)
+        self.spin = threading.Thread(target=self._spin_forever, daemon=True)
         self.spin.start()
         self.hb: Heartbeat | None = None
 
@@ -247,21 +247,43 @@ class RosTransport(Transport):
             v = self._pose
         return v[1] if v and time.monotonic() - v[0] <= 1.0 else None
 
+    def _spin_forever(self):
+        """The main executor, kept alive. One exception in a callback or a stale handle used to end
+        exe.spin() silently, and from then on no result, status or odometry arrived (live sessions
+        20261208T010332Z, 013058Z, 013820Z: InvalidHandle 'destruction was requested')."""
+        import rclpy
+        while rclpy.ok():
+            try:
+                self.exe.spin_once(timeout_sec=0.1)
+            except Exception as e:   # noqa: BLE001 - log and keep the runner's subscriptions alive
+                print(f"[transport] executor callback error (kept spinning): {type(e).__name__}: {e}", flush=True)
+
     def topic_rates(self, topics, seconds):
+        """Message rates, measured on a separate short-lived node and executor spun in this thread, so no
+        subscription is ever created or destroyed under the main executor (the race that killed its thread)."""
+        import rclpy
+        from rclpy.executors import SingleThreadedExecutor
         from rosidl_runtime_py.utilities import get_message
         from rclpy.qos import qos_profile_sensor_data
         types = dict(self.node.get_topic_names_and_types())
         counts = {t: 0 for t in topics}
-        subs = []
-        for t in topics:
-            if t not in types:
-                continue
-            cls = get_message(types[t][0])
-            subs.append(self.node.create_subscription(
-                cls, t, lambda _m, t=t: counts.__setitem__(t, counts[t] + 1), qos_profile_sensor_data))
-        time.sleep(seconds)
-        for s in subs:
-            self.node.destroy_subscription(s)
+        node = rclpy.create_node(f"autolab_rates_{os.getpid()}_{int(time.monotonic() * 1000) % 100000}")
+        exe = SingleThreadedExecutor()
+        exe.add_node(node)
+        try:
+            for t in topics:
+                if t not in types:
+                    continue
+                cls = get_message(types[t][0])
+                node.create_subscription(cls, t, lambda _m, t=t: counts.__setitem__(t, counts[t] + 1),
+                                         qos_profile_sensor_data)
+            t_end = time.monotonic() + seconds
+            while time.monotonic() < t_end:
+                exe.spin_once(timeout_sec=0.05)
+        finally:
+            exe.remove_node(node)
+            node.destroy_node()
+            exe.shutdown()
         return {t: counts[t] / seconds for t in topics}
 
     def publisher_count(self, topic):
