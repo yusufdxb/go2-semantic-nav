@@ -38,6 +38,7 @@ DEFAULT_WORLD = {
     "sport_on": True, "camera_ok": True, "odom_publishers": 1, "tf": True,
     "ours_alive": False,
     "exec_s": 0.01,
+    "block_turn_on": {},               # request-id substring -> "blocked: obstacle_turn_clearance ..." reason (once)
     "estop_on": [],                    # request-id substrings: that request ends ok:false "e-stop", e-stop stays on
     "rec_fail_once": [],               # segment folders recorded empty once
     "room": [-3.0, 3.6, -2.9, 3.1],    # walls (odom), xmin xmax ymin ymax
@@ -138,6 +139,7 @@ class FakeTransport(Transport):
         with world(self.path) as w:
             w["geofence_origin"] = msg
             w["origin_publishes"] += 1
+            w["server_origin"] = [msg["x"], msg["y"], msg["yaw"]]   # the real server's geofence follows the topic
 
     def lowstate(self):
         w = read(self.path)
@@ -166,6 +168,9 @@ class FakeTransport(Transport):
                 w["estop_on"] = [s for s in w["estop_on"] if s not in req["id"]]
                 w["estop"] = True
                 res.update(ok=False, reason="e-stop pressed during primitive")
+            elif k == "turn" and any(s in req["id"] for s in w.get("block_turn_on", {})):
+                s = next(s for s in w["block_turn_on"] if s in req["id"])
+                res.update(ok=False, reason=w["block_turn_on"].pop(s))
             elif k == "turn":
                 if abs(a["rad"]) > math.pi / 2 + 1e-6:
                     res.update(ok=False, reason="limit: turn > pi/2")
@@ -184,8 +189,10 @@ class FakeTransport(Transport):
                     x, y = ex, ey
                     res["walked_m"] = m
             elif k == "backup":
-                if a["m"] > 0.3:
+                if a["m"] > 0.3 + 1e-9:
                     res.update(ok=False, reason="limit: backup > 0.3 m")
+                else:
+                    x, y = x - a["m"] * math.cos(yaw), y - a["m"] * math.sin(yaw)
             elif k in ("stand", "sit", "hold"):
                 pass
             else:

@@ -133,7 +133,7 @@ def test_insufficient_replans_to_budget_then_fail_and_later_stages_run(env):
     for k in (1, 2, 3):
         assert 1 <= rounds.count(k) <= P.MAX_VIEWS_PER_ROUND
     aims = {v["round"]: v["aim"] for v in sp["viewpoints"] if v["round"] > 0}
-    assert aims == {1: "near_range", 2: "lateral_spread", 3: "oblique"}
+    assert aims == {1: "weak:z,pitch", 2: "weak:yaw", 3: "weak:roll"}
     check_heldout_never_fitted(r)
     assert len(open(os.path.join(r.sdir, "results", "calibrate", "invocations.jsonl")).readlines()) == 4
 
@@ -468,3 +468,59 @@ def test_motion_budget_derived_from_planned_legs(env):
     assert mb[0]["budget"] == min(R.MOTION_CEILING[4], math.ceil(R.LEG_FACTOR * mb[0]["planned_legs"])
                                   + R.PER_VIEW_EXTRA * P.INITIAL_VIEWPOINTS)
     assert r.stage(4)["motions"] <= r.stage(4)["motion_budget"] <= R.MOTION_CEILING[4]
+
+
+# ---------------------------------------------------------------- adapt to the start (owner, 2026-12-08)
+def test_no_viewpoints_relocates_resurveys_and_replans(env, monkeypatch):
+    real = P.plan_viewpoints
+
+    def plan(*a, **k):
+        return [] if k.get("area", 0) == 0 else real(*a, **k)
+    monkeypatch.setattr(P, "plan_viewpoints", plan)
+    r = env.runner(stages=[0, 1, 2, 4])
+    r.run()
+    assert statuses(r)[4] == "passed", r.stage(4)["reason"]
+    assert "after 1 relocations" in r.stage(4)["reason"]
+    L = ledger(r)
+    rel = [e for e in L if e["kind"] == "origin_relocated"]
+    assert len(rel) == 1 and rel[0]["area"] == 1
+    assert any(e["kind"] == "recovery" and e["area"] == 0 for e in L)
+    # resurvey at the new area, its own survey copy kept, and every viewpoint planned there
+    assert os.path.exists(os.path.join(r.sdir, "results", "survey", "survey_A1_.json"))
+    assert {v["area"] for v in r.split()["viewpoints"]} == {1}
+    w = fakes.read(env.world)
+    assert w["geofence_origin"] is not None and w["origin_publishes"] >= 2
+    assert all(q["ok"] for q in w["requests"])
+
+
+def test_boxed_in_fails_cleanly_without_walking(env, monkeypatch):
+    monkeypatch.setattr(P, "plan_viewpoints", lambda *a, **k: [])
+    monkeypatch.setattr(P, "relocation_target", lambda *a, **k: None)
+    r = env.runner(stages=[0, 1, 2, 4])
+    r.run()
+    assert statuses(r)[4] == "failed"
+    assert "no reachable alternative observation area" in r.stage(4)["reason"]
+    w = fakes.read(env.world)
+    assert not [q for q in w["requests"] if q["id"].startswith("s4-") and q["kind"] == "walk"]
+
+
+def test_relocations_are_bounded(env, monkeypatch):
+    monkeypatch.setattr(P, "plan_viewpoints", lambda *a, **k: [])
+    r = env.runner(stages=[0, 1, 2, 4])
+    r.run()
+    assert statuses(r)[4] == "failed"
+    assert len([e for e in ledger(r) if e["kind"] == "origin_relocated"]) <= R.MAX_RELOCATIONS
+
+
+def test_blocked_survey_turn_escapes_and_survey_passes(env):
+    reason = ("blocked: obstacle_turn_clearance: a scan return 0.42 m from the robot centre (a turn of 50 deg sweeps "
+              "it), a turn could hit it [nearest x=-0.25 y=-0.33 bearing=-128 deg side=right]")
+    with fakes.world(env.world) as w:
+        w["block_turn_on"] = {"-H3-": reason}
+    r = env.runner(stages=[0, 1, 2])
+    r.run()
+    assert statuses(r)[2] == "passed", r.stage(2)["reason"]
+    L = ledger(r)
+    esc = [e for e in L if e["kind"] == "survey_escape"]
+    assert len(esc) == 1 and esc[0]["move"] == "walk"     # return behind the robot: step forward, away from it
+    assert r.stage(2)["steps"]["H3"]["valid"]

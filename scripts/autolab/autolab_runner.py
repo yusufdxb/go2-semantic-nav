@@ -70,11 +70,11 @@ RESULT_CANCEL_S = 6.0                # server: deadline, then cancel (<= 6 s), t
 RESULT_RELEASE_S = 6.0
 RESULT_MARGIN_S = 3.0
 DONE = ("passed", "failed", "skipped")
-RELOCATE_OPEN_M = 2.5        # a survey heading counts as open with this much free range ahead
-RELOCATE_MIN_OPEN = 8        # relocate unless all 8 headings are open (live 20261208T013058Z: 6 of 8 >= 1.5 m
-                             # still left 6 of 7 viewpoints unreachable; hidden low clutter stopped the walks)
-RELOCATE_MAX_M = 2.0         # at most this far (inside the 2.5 m geofence of the first origin)
-RELOCATE_STANDOFF_M = 1.2    # stop this short of the first LiDAR return along the corridor
+RELOCATE_MAX_M = 2.0         # an alternative observation area is at most this far from the current origin
+MAX_RELOCATIONS = 2          # stage 4 recovery: at most this many alternative areas (relocate, resurvey, replan)
+SESSION_RADIUS_M = 4.0       # no observation area farther than this from the session's first origin
+RELOCATION_MOTIONS = 40      # motion budget added to stage 4 per relocation (walk legs + 8-heading resurvey)
+SURVEY_ESCAPES = 2           # survey: blocked turns answered by one short escape move each, at most this many
 SAFETY_REFUSAL = re.compile(r"geofence|limit|busy|invalid|reject|unknown kind|not enabled", re.I)
 CLOCK_MIN_UNIX = 1767225600   # 2026-01-01: the Orin has no RTC and boots at 1970 unless run_lab.sh set it
 GROOT_PATTERNS = ("mosaic_node", "mosaic_bt_runner", "groot_system.launch")
@@ -143,6 +143,16 @@ class SafetyPause(Exception):
 
 class StageFailed(Exception):
     pass
+
+
+def vp_from_dict(d: dict) -> P.Viewpoint:
+    """A split.json row as a Viewpoint; rows written before a field existed get its default."""
+    keys = P.Viewpoint.__dataclass_fields__.keys()
+    return P.Viewpoint(**{k: d[k] for k in keys if k in d})
+
+
+class SweptBlocked(Exception):
+    """The live map has returns inside the body's swept area for the next request: it is never sent."""
 
 
 class MotionRefused(Exception):
@@ -253,7 +263,7 @@ class Runner:
         self.s = {"v": 1, "session": sid, "created": utc(), "state": "RUNNING", "dry_run": dry_run,
                   "stages_selected": stages, "origin": None, "last_pose_odom": None, "pause_used_s": 0.0,
                   "safety_locked": False, "needs_stand": False, "resumes": 0,
-                  "motion": self.cfg.motion, "translation_locked": None,
+                  "motion": self.cfg.motion, "translation_locked": None, "area": 0,
                   "stages": {str(n): {"name": STAGES[n][0], "status": "pending", "attempts": 0, "motions": 0,
                                       "wall_s": 0.0, "steps": {}, "running_step": None, "reason": None}
                              for n in STAGES}}
@@ -533,7 +543,7 @@ class Runner:
         legs = 0
         obst = self.obstacles()
         for d in vps:
-            vp = P.Viewpoint(**{k: d[k] for k in P.Viewpoint.__dataclass_fields__})
+            vp = vp_from_dict(d)
             reqs = P.legs_to(pose, vp, obst)
             legs += len(reqs)
             pose = P.predicted_end(pose, reqs)
@@ -546,29 +556,121 @@ class Runner:
         self.ledger.append("motion_budget", stage=st_n, planned_legs=legs, viewpoints=len(vps), derived=derived,
                            budget=new, ceiling=MOTION_CEILING.get(st_n))
 
+    # ---------------------------------------------------------------- live map of the current area
+    def _map_paths(self):
+        d = os.path.join(self.sdir, "results", "map")
+        os.makedirs(d, exist_ok=True)
+        a = self.s.get("area", 0)
+        return os.path.join(d, f"area{a}_obstacles.npy"), os.path.join(d, f"area{a}_scans.json")
+
+    def map_obstacles(self) -> np.ndarray:
+        """Survey obstacles of the current area fused with every later observation (viewpoint and transit
+        clouds, server clearance refusals): what routes are validated against."""
+        po, _ = self._map_paths()
+        live = np.load(po) if os.path.exists(po) else np.zeros((0, 2))
+        base = self.obstacles()
+        return P.obstacle_set(np.concatenate([base, live])) if len(live) else base
+
+    def map_scans(self) -> list:
+        _, ps = self._map_paths()
+        return json.load(open(ps)) if os.path.exists(ps) else []
+
+    def map_add(self, xy: np.ndarray, scan_at=None, why: str = "") -> None:
+        """Add fresh obstacle points (origin frame); with scan_at=(x, y) also record the polar free range seen
+        from there, which extends the observed (known-free) space."""
+        if len(xy) == 0 and scan_at is None:
+            return
+        po, ps = self._map_paths()
+        old = np.load(po) if os.path.exists(po) else np.zeros((0, 2))
+        new = P.obstacle_set(np.concatenate([old, np.asarray(xy, float).reshape(-1, 2)]))
+        np.save(po, new.astype(np.float32))
+        if scan_at is not None:
+            rel = np.asarray(xy, float).reshape(-1, 2) - np.array(scan_at[:2])
+            scans = self.map_scans()
+            scans.append([float(scan_at[0]), float(scan_at[1]), P.scan_from_cloud(rel).tolist()])
+            write_json_atomic(ps, scans)
+        self.ledger.append("map_update", area=self.s.get("area", 0), points=int(len(xy)), total=int(len(new)),
+                           scan=None if scan_at is None else [round(scan_at[0], 3), round(scan_at[1], 3)], why=why)
+
+    def map_add_segment(self, segment: str, pose_odom, why: str) -> None:
+        seg = os.path.join(self.sdir, "capture", segment)
+        try:
+            xy = self.compute(lambda: self.cloud_xy_origin(seg, pose_odom))
+        except Exception as e:  # noqa: BLE001 - a bad cloud file must not stop the stage; the map stays as it was
+            self.ledger.append("map_update_failed", segment=segment, error=str(e)[:200])
+            return
+        here = self.to_origin(pose_odom)
+        self.map_add(xy, scan_at=here[:2], why=why)
+
+    def map_add_refusal(self, reason: str) -> None:
+        p = P.parse_blocked_point(reason)
+        if p is None:
+            return
+        x, y, yaw = self.to_origin(self.pose_now())
+        c, s = math.cos(yaw), math.sin(yaw)
+        gx, gy = x + c * p[0] - s * p[1], y + s * p[0] + c * p[1]
+        pts = np.array([[gx + dx, gy + dy] for dx in (-0.05, 0, 0.05) for dy in (-0.05, 0, 0.05)])
+        self.map_add(pts, why=f"server refusal: {reason[:120]}")
+
+    def guarded_motion(self, st_n: int, step: str, req: dict) -> dict:
+        """Swept-footprint check against the live map (survey + fresh observations), then the request. The
+        relaxed start-zone clearance of the route search never bypasses this check."""
+        pose = self.to_origin(self.pose_now())
+        hits = P.swept_collision(self.map_obstacles(), pose, req)
+        if hits:
+            self.ledger.append("swept_refused", step=step, req=req, pose_origin=[round(v, 3) for v in pose], points=hits)
+            raise SweptBlocked(f"{hits} mapped returns inside the swept footprint of {req['kind']} {req['args']}")
+        return self.motion(st_n, step, req["kind"], req["args"])
+
+    def trav_from(self, pose_origin) -> P.Traversability:
+        """Footprint-aware traversability of the current area (live map, unknown space not traversable),
+        route search started at `pose_origin`."""
+        ranges = np.array(self.survey()["ranges"])
+        scans = [(s[0], s[1], s[2]) for s in self.map_scans()]
+        return P.Traversability(self.map_obstacles(), ranges, start=pose_origin[:2],
+                                geofence_m=self.cfg.geofence_m, scans=scans)
+
     def go_to(self, st_n: int, step: str, vp: P.Viewpoint) -> None:
-        obstacles = self.obstacles()
-        for _ in range(3):   # re-plan from the measured pose after each leg set (odometry-checked walks drift)
+        """Route from the measured pose through the live map, revalidated before every leg set; a clearance
+        refusal or shield stop adds the reported return to the map, backs away once, and replans."""
+        for attempt in range(4):   # re-plan from the measured pose after each leg set (odometry-checked walks drift)
             here = self.to_origin(self.pose_now())
-            reqs = self.compute(lambda: P.legs_to(here, vp, obstacles))
+            trav = self.compute(lambda: self.trav_from(here))
+            if math.hypot(vp.x - here[0], vp.y - here[1]) >= P.ARRIVE_M and trav.route(vp.x, vp.y) is None:
+                raise MotionRefused(f"{vp.id}: no route through observed free space from the current pose")
+            reqs = P.legs_to(here, vp, None, trav=trav)
             if not reqs:
                 return
+            if attempt:
+                self.ledger.append("route_replanned", viewpoint=vp.id, attempt=attempt, legs=len(reqs))
+            swept_blocked = False
             for r in reqs:
                 try:
-                    res = self.motion(st_n, step, r["kind"], r["args"])
+                    res = self.guarded_motion(st_n, step, r)
                     if (r["kind"] == "walk" and res.get("reason") == "wall_stop"
                             and float(res.get("walked_m") or 0.0) < 0.05):
                         raise ObstacleBlocked(f"wall_stop: walk toward {vp.id} did not move")
                 except ObstacleBlocked as e:
-                    if self.s.get("translation_locked") or getattr(self, "_backed_off", None) == (step, vp.id):
-                        raise MotionRefused(f"{vp.id}: {e} (already backed away once)") from e
-                    self._backed_off = (step, vp.id)
-                    self.ledger.append("obstacle_backoff", step=step, viewpoint=vp.id, reason=str(e))
-                    self.motion(st_n, step, "backup", {"m": 0.3})   # qualified backup, its own rear checks
-                    break                                            # re-plan from the new pose
-        rest = P.legs_to(self.to_origin(self.pose_now()), vp, obstacles)
+                    self.map_add_refusal(str(e))
+                    if self.s.get("translation_locked"):
+                        raise MotionRefused(f"{vp.id}: {e} (translations locked)") from e
+                    if getattr(self, "_backed_off", None) != (step, vp.id):
+                        self._backed_off = (step, vp.id)
+                        self.ledger.append("obstacle_backoff", step=step, viewpoint=vp.id, reason=str(e))
+                        try:
+                            self.motion(st_n, step, "backup", {"m": 0.3})   # qualified backup, its own rear checks
+                        except ObstacleBlocked as e2:
+                            self.map_add_refusal(str(e2))
+                    break                                            # re-plan from the new pose and map
+                except SweptBlocked as e:
+                    if swept_blocked or attempt:
+                        raise MotionRefused(f"{vp.id}: {e}") from e
+                    swept_blocked = True
+                    break
+        here = self.to_origin(self.pose_now())
+        rest = P.legs_to(here, vp, None, trav=self.trav_from(here))
         if any(r["kind"] == "walk" for r in rest):
-            raise MotionRefused(f"could not reach {vp.id} within 3 leg sets")
+            raise MotionRefused(f"could not reach {vp.id} within 4 leg sets")
 
     def turn_to(self, st_n: int, step: str, yaw_origin: float) -> None:
         for _ in range(3):
@@ -730,8 +832,7 @@ class Runner:
         self.write_split(sp)
 
     def viewpoints(self) -> list[P.Viewpoint]:
-        keys = P.Viewpoint.__dataclass_fields__.keys()
-        return [P.Viewpoint(**{k: v[k] for k in keys}) for v in self.split()["viewpoints"]]
+        return [vp_from_dict(v) for v in self.split()["viewpoints"]]
 
     # ---------------------------------------------------------------- survey data for planning
     def survey(self) -> dict:
@@ -864,63 +965,74 @@ class Runner:
         r = self.survey_pass(n, "")
         if r["valid_headings"] < P.N_HEADINGS - 2:
             raise StageFailed(f"only {r['valid_headings']} of {P.N_HEADINGS} survey headings valid")
-        moved = self.step(n, "relocate", lambda: self.relocate(n))
-        if moved.get("moved"):
-            r = self.survey_pass(n, "R1_")
-            if r["valid_headings"] < P.N_HEADINGS - 2:
-                raise StageFailed(f"only {r['valid_headings']} of {P.N_HEADINGS} survey headings valid after relocation")
-            return f"{r['valid_headings']} headings (relocated {moved['walked_m']:.2f} m to open floor)"
-        return f"{r['valid_headings']} headings ({moved.get('why', 'not relocated')})"
+        return f"{r['valid_headings']} headings" + (f" ({r['blocked']} blocked turns)" if r.get("blocked") else "")
 
-    def relocate(self, n: int) -> dict:
-        """Cramped start (owner, 2026-12-08: 'walk it somewhere more open, the room is huge'): walk once,
-        through the qualified walk primitive, toward the most open direction the survey LiDAR saw, then make
-        the new pose the session origin (a planned move, ledgered; not an odometry correction).
-
-        Cramped = fewer than RELOCATE_MIN_OPEN of the 8 survey headings have >= RELOCATE_OPEN_M free.
-        Target: the azimuth with the largest free corridor (+-15 deg), at most RELOCATE_MAX_M away, stopping
-        RELOCATE_STANDOFF_M short of the first return, with CLEARANCE_M kept along the path."""
-        sv = self.survey()
-        free = [h["free_ahead_m"] for h in sv["features"]]
-        n_open = sum(f >= RELOCATE_OPEN_M for f in free)
-        if n_open >= RELOCATE_MIN_OPEN:
-            return {"moved": False, "why": f"open enough ({n_open} of {len(free)} headings >= {RELOCATE_OPEN_M} m)"}
-        if self.s.get("translation_locked"):
-            return {"moved": False, "why": f"cramped but translations locked: {self.s['translation_locked']}"}
-        ranges = np.array(sv["ranges"])
-        obst = self.obstacles()
-        best = None
-        for k in range(0, 360, 5):
-            a = math.radians(k - 180)
-            corridor = P.range_at(ranges, a, math.radians(15))
-            d = min(RELOCATE_MAX_M, corridor - RELOCATE_STANDOFF_M)
-            if d < 0.5:
-                continue
-            tgt = (d * math.cos(a), d * math.sin(a))
-            if not P.path_clear((0.0, 0.0), tgt, obst, P.CLEARANCE_M * 0.6):
-                continue
-            if best is None or d > best[1]:
-                best = (a, d, corridor)
-        self.ledger.append("relocate_plan", open_headings=n_open, free_ahead=free,
-                           chosen=None if best is None else {"azimuth_deg": round(math.degrees(best[0]), 1),
-                                                             "walk_m": round(best[1], 2), "corridor_m": round(best[2], 2)})
-        if best is None:
-            return {"moved": False, "why": "cramped and no clear corridor >= 0.5 m"}
-        a, d, _ = best
-        self.turn_to(n, "reloc_turn", a)
+    def escape_blocked_turn(self, n: int, step: str, reason: str) -> bool:
+        """A survey turn refused by the pre-motion clearance check (an obstacle inside the turn sweep): move
+        0.3 m away from the reported return (walk if it is behind, qualified backup if it is ahead), each move
+        with its own server-side clearance check. Returns True if the robot moved."""
+        m = re.search(r"bearing=(-?[0-9.]+)", reason)
+        if m is None or self.s.get("translation_locked"):
+            return False
+        bearing = float(m.group(1))
+        kind, args = ("walk", {"m": 0.3}) if abs(bearing) > 90 else ("backup", {"m": 0.3})
+        self.ledger.append("survey_escape", step=step, bearing_deg=bearing, move=kind, reason=reason)
         p0 = self.pose_now()
-        left = d
-        while left >= P.WALK_MIN_M:
-            step = min(P.WALK_MAX_M, left)
-            try:
-                res = self.motion(n, "reloc_walk", "walk", {"m": P.q4(step)})
-            except ObstacleBlocked as e:
-                self.ledger.append("relocate_stopped", reason=str(e))
-                break
-            w = float(res.get("walked_m") or 0.0)
-            if w < 0.05:
-                break
-            left -= w
+        try:
+            self.motion(n, f"{step}_escape", kind, args)
+        except ObstacleBlocked as e:
+            self.ledger.append("survey_escape_blocked", step=step, reason=str(e))
+            return False
+        p1 = self.pose_now()
+        return math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 0.05
+
+    def relocate(self, n: int, k: int) -> dict:
+        """Stage 4 recovery (owner, 2026-12-08: the system adapts to wherever the GO2 starts): walk, through the
+        qualified walk primitive, along a footprint-aware route to an alternative observation area (reachable,
+        working clearance, RELOCATE_MAX_M at most, >= 1 m from every earlier area, inside SESSION_RADIUS_M of the
+        first origin), then make the new pose the session origin (a planned move, ledgered; not an odometry
+        correction). The caller resurveys and replans there."""
+        if self.s.get("translation_locked"):
+            return {"moved": False, "why": f"translations locked: {self.s['translation_locked']}"}
+        here = self.to_origin(self.pose_now())
+        trav = self.compute(lambda: self.trav_from(here))
+        areas = self.s.setdefault("areas", [list(self.s["origin"])])
+        first = areas[0]
+        avoid = [self.to_origin(a)[:2] for a in areas]
+        cands = P.relocation_target(trav, avoid, max_m=RELOCATE_MAX_M)
+        if cands is not None:
+            o = self.s["origin"]
+            c, s_ = math.cos(o[2]), math.sin(o[2])
+            gx, gy = o[0] + c * cands["x"] - s_ * cands["y"], o[1] + s_ * cands["x"] + c * cands["y"]
+            if math.hypot(gx - first[0], gy - first[1]) > SESSION_RADIUS_M:
+                cands = None
+        self.ledger.append("relocate_plan", area=k, start_clearance_m=round(trav.start_clr, 3),
+                           reachable_cells=int(np.isfinite(trav.dist).sum()),
+                           chosen=None if cands is None else {"x": round(cands["x"], 2), "y": round(cands["y"], 2),
+                                                              "route": [[round(a, 2), round(b, 2)] for a, b in cands["route"]],
+                                                              "score": cands["score"]})
+        if cands is None:
+            return {"moved": False, "why": "no reachable alternative observation area"}
+        st = self.stage(n)
+        st["motion_budget"] = min(MOTION_CEILING.get(n, 10 ** 6), self.motion_budget(n) + RELOCATION_MOTIONS)
+        self.save()
+        p0 = self.pose_now()
+        goal = P.Viewpoint(id=f"A{k}", index=0, split="fit", round=0, x=cands["x"], y=cands["y"], yaw=0.0,
+                           route=[list(p) for p in cands["route"]])
+        try:
+            for _ in range(3):
+                pose = self.to_origin(self.pose_now())
+                reqs = P.legs_along(pose, P.legs_route(self.trav_from(pose), goal), None)
+                if not any(r["kind"] == "walk" for r in reqs):
+                    break
+                for r in reqs:
+                    res = self.guarded_motion(n, f"A{k}_walk", r)
+                    if r["kind"] == "walk" and float(res.get("walked_m") or 0.0) < 0.05:
+                        raise ObstacleBlocked("relocation walk did not move")
+        except (ObstacleBlocked, SweptBlocked) as e:
+            if isinstance(e, ObstacleBlocked):
+                self.map_add_refusal(str(e))
+            self.ledger.append("relocate_stopped", area=k, reason=str(e))
         p1 = self.pose_now()
         walked = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
         if walked < 0.3:
@@ -928,18 +1040,33 @@ class Runner:
         old = self.s["origin"]
         self.s["origin"] = list(p1)
         self.s["last_pose_odom"] = list(p1)
+        self.s["area"] = k
+        areas.append(list(p1))
         self.save()
-        self.ledger.append("origin_relocated", old_origin=old, new_origin=list(p1), walked_m=round(walked, 3),
-                           why="planned relocation to open floor before viewpoint planning")
+        self.ledger.append("origin_relocated", area=k, old_origin=old, new_origin=list(p1), walked_m=round(walked, 3),
+                           why="no usable viewpoints in the previous area: alternative observation area")
         self.publish_origin()
         return {"moved": True, "walked_m": walked, "new_origin": list(p1)}
 
     def survey_pass(self, n: int, pre: str) -> dict:
         heads = P.survey_headings()
         feats = []
+        self._escapes = 0
         for k, h in enumerate(heads):
             def do(k=k, h=h):
-                self.turn_to(n, f"{pre}H{k}", h)
+                try:
+                    self.turn_to(n, f"{pre}H{k}", h)
+                except ObstacleBlocked as e:
+                    moved = self._escapes < SURVEY_ESCAPES and self.escape_blocked_turn(n, f"{pre}H{k}", str(e))
+                    self._escapes += 1 if moved else 0
+                    try:
+                        if not moved:
+                            raise
+                        self.turn_to(n, f"{pre}H{k}", h)
+                    except ObstacleBlocked as e2:
+                        self.ledger.append("survey_heading_blocked", step=f"{pre}H{k}", reason=str(e2))
+                        return {"heading": h, "valid": False, "blocked": str(e2), "pose_odom": list(self.pose_now()),
+                                "segment": None}
                 pose = self.pose_now()
                 v = self.capture_static(n, f"{pre}survey_H{k}")
                 out = {"heading": h, "valid": v["ok"], "pose_odom": list(pose), "segment": v["segment"]}
@@ -951,13 +1078,17 @@ class Runner:
                     out["image"] = P.image_features(gray) if gray is not None else {}
                 return out
             feats.append(self.step(n, f"{pre}H{k}", do))
-        self.step(n, f"{pre}return", lambda: (self.turn_to(n, f"{pre}return", 0.0), {"ok": True})[1])
+        def ret():
+            try:
+                self.turn_to(n, f"{pre}return", 0.0)
+            except ObstacleBlocked as e:
+                self.ledger.append("survey_return_blocked", reason=str(e))
+            return {"ok": True}
+        self.step(n, f"{pre}return", ret)
         def score():
             xy = [np.load(os.path.join(self.sdir, "capture", f["segment"], "obstacles_xy_origin.npy"))
                   for f in feats if f["valid"]]
-            obst = np.concatenate(xy) if xy else np.zeros((0, 2))
-            if len(obst) > 20000:
-                obst = obst[np.random.default_rng(0).choice(len(obst), 20000, replace=False)]
+            obst = P.obstacle_set(np.concatenate(xy)) if xy else np.zeros((0, 2))   # every occupied voxel
             ranges = P.scan_from_cloud(obst)
             hf = []
             for f in feats:
@@ -972,8 +1103,10 @@ class Runner:
             os.makedirs(os.path.join(self.sdir, "results", "survey"), exist_ok=True)
             np.save(os.path.join(self.sdir, "results", "survey", "obstacles_xy.npy"), obst.astype(np.float32))
             write_json_atomic(os.path.join(self.sdir, "results", "survey", "survey.json"), out)
+            write_json_atomic(os.path.join(self.sdir, "results", "survey", f"survey_{pre or 'start'}.json"), out)
+            np.save(os.path.join(self.sdir, "results", "survey", f"obstacles_xy_{pre or 'start'}.npy"), obst.astype(np.float32))
             self.ledger.append("survey_scores", scores=sc, free_ahead=[h["free_ahead_m"] for h in hf])
-            return {"valid_headings": sum(f["valid"] for f in feats)}
+            return {"valid_headings": sum(f["valid"] for f in feats), "blocked": sum(bool(f.get("blocked")) for f in feats)}
         r = self.step(n, f"{pre}score", lambda: self.compute(score))
         return r
 
@@ -1039,10 +1172,13 @@ class Runner:
     def plan_round(self, n: int, sid: str, count: int, round_no: int, weak_axes=None) -> list[dict]:
         def plan():
             sv = self.survey()
-            existing, obst = self.viewpoints(), self.obstacles()
+            allv, obst = self.viewpoints(), self.obstacles()
+            area = self.s.get("area", 0)
+            existing = [v for v in allv if v.area == area]
+            first = max([v.index for v in allv], default=0) + 1
             vps = self.compute(lambda: P.plan_viewpoints(
                 sv["scores"], sv["features"], np.array(sv["ranges"]), count, existing, round_no=round_no,
-                weak_axes=weak_axes, geofence_m=self.cfg.geofence_m, obstacles=obst))
+                weak_axes=weak_axes, geofence_m=self.cfg.geofence_m, obstacles=obst, first_index=first, area=area))
             self.add_viewpoints(vps)     # split.json first, then any capture
             self.add_motion_budget(n, [v.to_dict() for v in vps])
             self.ledger.append("plan", stage=n, round=round_no, weak_axes=weak_axes,
@@ -1051,7 +1187,7 @@ class Runner:
         return self.step(n, sid, plan)
 
     def visit(self, n: int, sid: str, vpd: dict) -> dict:
-        vp = P.Viewpoint(**{k: vpd[k] for k in P.Viewpoint.__dataclass_fields__})
+        vp = vp_from_dict(vpd)
 
         def do():
             try:
@@ -1060,28 +1196,63 @@ class Runner:
                 self.mark_viewpoint(vp.id, False)
                 self.ledger.append("viewpoint_unreachable", viewpoint=vp.id, reason=str(e))
                 return {"id": vp.id, "split": vp.split, "valid": False, "reason": f"unreachable: {e}"}
-            pose = self.to_origin(self.pose_now())
+            pose_odom = self.pose_now()
+            pose = self.to_origin(pose_odom)
             st = self.capture_static(n, vp.id)
+            if st["ok"]:
+                self.map_add_segment(st["segment"], pose_odom, f"static view {vp.id}")
             self.mark_viewpoint(vp.id, st["ok"], pose)
             return {"id": vp.id, "split": vp.split, "valid": st["ok"], "moving_valid": mv["ok"],
                     "pose_origin": list(pose), "reasons": st["reasons"]}
         return self.step(n, sid, do)
 
+    def ordered(self, vps: list) -> list:
+        """Visit order for a planned round (deterministic from the plan and the map; split labels unchanged)."""
+        if not vps:
+            return vps
+        here = self.to_origin(self.pose_now())
+        trav = self.compute(lambda: self.trav_from(here))
+        by_id = {v["id"]: v for v in vps}
+        return [by_id[v.id] for v in P.visit_order([vp_from_dict(v) for v in vps], trav)]
+
     def st4_viewpoints(self, n: int) -> str:
-        vps = self.plan_round(n, "plan0", P.INITIAL_VIEWPOINTS, 0)
-        res = [self.visit(n, v["id"], v) for v in vps]
+        """Plan and visit viewpoints in the current area; if the area yields too few (fewer than MIN_PLANNED
+        planned, or too few valid after one top-up), recover: relocate to an alternative observation area,
+        resurvey, replan. At most MAX_RELOCATIONS areas after the start, all through the qualified primitives."""
+        res: list = []
 
         def counts(rs):
             return (sum(r["valid"] for r in rs if r["split"] == "fit"),
                     sum(r["valid"] for r in rs if r["split"] == "heldout"))
-        fit, held = counts(res)
-        if held < P.MIN_HELDOUT or fit < P.MIN_HELDOUT:
-            extra = self.plan_round(n, "plan0b", 3 * max(1, P.MIN_HELDOUT - held), 0)
-            res += [self.visit(n, v["id"], v) for v in extra]
+        why = ""
+        for k in range(MAX_RELOCATIONS + 1):
+            pre = "" if k == 0 else f"A{k}_"
+            if k > 0:
+                mv = self.step(n, f"{pre}relocate", lambda k=k: self.relocate(n, k))
+                if not mv.get("moved"):
+                    why += f"; area {k}: {mv.get('why')}"
+                    break
+                sv = self.survey_pass(n, pre)
+                if sv["valid_headings"] < P.N_HEADINGS - 2:
+                    why += f"; area {k}: only {sv['valid_headings']} survey headings valid"
+                    continue
+            vps = self.plan_round(n, f"{pre}plan0", P.INITIAL_VIEWPOINTS, 0)
+            if len(vps) < P.MIN_PLANNED:
+                why += f"; area {k}: {len(vps)} viewpoints planned (< {P.MIN_PLANNED})"
+                self.ledger.append("recovery", stage=n, area=k, why=f"{len(vps)} viewpoints planned")
+                continue
+            res += [self.visit(n, v["id"], v) for v in self.ordered(vps)]
             fit, held = counts(res)
-        if held < P.MIN_HELDOUT or fit < P.MIN_HELDOUT:
-            raise StageFailed(f"valid viewpoints fit={fit} heldout={held} (need {P.MIN_HELDOUT} each)")
-        return f"fit={fit} heldout={held}"
+            if held < P.MIN_HELDOUT or fit < P.MIN_HELDOUT:
+                extra = self.plan_round(n, f"{pre}plan0b", 3 * max(1, P.MIN_HELDOUT - held), 0)
+                res += [self.visit(n, v["id"], v) for v in self.ordered(extra)]
+                fit, held = counts(res)
+            if held >= P.MIN_HELDOUT and fit >= P.MIN_HELDOUT:
+                return f"fit={fit} heldout={held}" + (f" (area {k} after {k} relocations)" if k else "")
+            why += f"; area {k}: valid fit={fit} heldout={held}"
+            self.ledger.append("recovery", stage=n, area=k, why=f"valid fit={fit} heldout={held}")
+        fit, held = counts(res)
+        raise StageFailed(f"valid viewpoints fit={fit} heldout={held} (need {P.MIN_HELDOUT} each){why}")
 
     def st5_calibrate(self, n: int) -> str:
         for r in range(P.MAX_REPLAN_ROUNDS + 1):

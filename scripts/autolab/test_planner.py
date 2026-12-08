@@ -98,17 +98,23 @@ def test_plan_viewpoints_geofence_free_space_split_deterministic():
 
 
 def test_weak_axes_steer_the_replan():
+    """A re-plan for weak axes adds more information on those axes than a plain re-plan of the same size."""
     xy, ranges, feats, scores = survey_fixture()
     base = P.plan_viewpoints(scores, feats, ranges, 9, [], obstacles=xy)
-    near = P.plan_viewpoints(scores, feats, ranges, 6, base, round_no=1, weak_axes=["z", "pitch"], obstacles=xy)
-    assert {v.aim for v in near} == {"near_range"}
-    dist = [math.hypot(v.target[0] - v.x, v.target[1] - v.y) for v in near]
-    base_dist = [math.hypot(v.target[0] - v.x, v.target[1] - v.y) for v in base]
-    assert np.mean(np.abs(np.array(dist) - 1.1)) < np.mean(np.abs(np.array(base_dist) - 1.1))
-    lat = P.plan_viewpoints(scores, feats, ranges, 6, base, round_no=1, weak_axes=["yaw"], obstacles=xy)
-    assert {v.aim for v in lat} == {"lateral_spread"}
-    assert P.aims_for_weak_axes(["roll", "x", "bogus"]) == ["oblique", "lateral_spread"]
-    assert P.aims_for_weak_axes([]) == ["coverage"]
+    struct = P.structure_points(xy)
+    w = P.point_weights(struct, scores)
+
+    def info(vps):
+        I = np.zeros((6, 6))
+        for v in vps:
+            I += P.view_information(struct, w, v.x, v.y, v.yaw)[0]
+        return np.diag(I)
+    for axes in (["z", "pitch"], ["yaw"], ["roll"]):
+        plain = P.plan_viewpoints(scores, feats, ranges, 6, base, round_no=1, obstacles=xy)
+        weak = P.plan_viewpoints(scores, feats, ranges, 6, base, round_no=1, weak_axes=axes, obstacles=xy)
+        assert {v.aim for v in weak} == {"weak:" + ",".join(axes)}
+        idx = [P.AXIS_INDEX[a] for a in axes]
+        assert sum(info(weak)[i] / info(plain)[i] for i in idx) / len(idx) >= 1.0
 
 
 def test_legs_to_reaches_target_within_limits():
@@ -116,14 +122,15 @@ def test_legs_to_reaches_target_within_limits():
     vps = P.plan_viewpoints(scores, feats, ranges, 9, [], obstacles=xy)
     pose = (0.0, 0.0, 0.0)
     for v in vps:
-        reqs = P.legs_to(pose, v, xy)
+        trav = P.Traversability(xy, ranges, start=pose[:2])
+        reqs = P.legs_to(pose, v, xy, trav=trav)
         for r in reqs:
             if r["kind"] == "turn":
                 assert abs(r["args"]["rad"]) <= P.TURN_MAX_RAD + 1e-9
             else:
                 assert P.WALK_MIN_M - 1e-9 <= r["args"]["m"] <= P.WALK_MAX_M + 1e-9
         end = P.predicted_end(pose, reqs)
-        assert math.hypot(end[0] - v.x, end[1] - v.y) < P.WALK_MIN_M + 1e-6
+        assert math.hypot(end[0] - v.x, end[1] - v.y) < P.ARRIVE_M + 1e-6   # the registered arrival tolerance
         assert abs(P.wrap(end[2] - v.yaw)) < 0.03 + 1e-6
         pose = end
 
