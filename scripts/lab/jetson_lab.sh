@@ -29,7 +29,13 @@ set -uo pipefail
 
 LAB=${GSN_LAB:-$HOME/gsn_lab}
 WS=${GSN_WS:-$HOME/gsn_ws}
-RUN=${GSN_RUN:-$LAB/runs/current}
+# Default run folder: the active autonomous session (sessions/active, kept by autolab_runner.py) while it
+# still has pidfiles, so `down` and `status` see what the session started; else runs/current.
+if [ -z "${GSN_RUN:-}" ] && [ -d "$LAB/sessions/active/pids" ] && [ -n "$(ls -A "$LAB/sessions/active/pids" 2>/dev/null)" ]; then
+  RUN=$(readlink -f "$LAB/sessions/active")
+else
+  RUN=${GSN_RUN:-$LAB/runs/current}
+fi
 PW=${JETSON_PW:-123}
 IFACE=${GO2_IFACE:-enP8p1s0}
 RMEM=33554432
@@ -205,17 +211,25 @@ mosaic_env() {  # the deployed MOSAIC install (relay, Go2Robot, guardian), read-
   echo "$m" > "$RUN/mosaic_setup"
 }
 
-autoup() {  # [decoder] autonomous session (GSN_RUN = session folder). Starts the autolab safety layer
+autoup() {  # live|dry [decoder] autonomous session (GSN_RUN = session folder). Starts the autolab safety layer
   # (go2_autolab autolab_safety.launch.py: MOSAIC relay -> /odom, TF odom->base_link, /go2/lidar/points;
   # guardian, bridge, shield, primitive_server), then camera + depth. Never go2_localization: one relay only.
-  local decoder=${1:-nvv4l2}
+  # The motion mode is explicit: live -> dry_run:=false, dry -> dry_run:=true (the launch defaults to true).
+  local mode=${1:-} decoder=${2:-nvv4l2} dry
+  case $mode in
+    live) dry=false ;;
+    dry) dry=true ;;
+    *) echo "autoup: first argument must be live or dry (got '$mode')"; return 64 ;;
+  esac
   env_setup
   mosaic_env || return 1
   local f
   for f in "$RUN"/pids/*; do
-    [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && { echo "autoup: $(basename "$f") already running (down first)"; return 1; }
+    [ -f "$f" ] && owned_group "$(cat "$f")" && { echo "autoup: $(basename "$f") already running (down first)"; return 1; }
   done
-  pgrep -f go2_state_relay_node >/dev/null && { echo "autoup: go2_localization relay running: refusing (exactly one relay)"; return 1; }
+  # go2_localization's relay by package path (the MOSAIC relay is also NAMED go2_state_relay_node)
+  pgrep -f '(^|[ /])go2_localization([ /]|$)' >/dev/null \
+    && { echo "autoup: go2_localization relay running: refusing (exactly one relay)"; return 1; }
   local cfg="$WS/install/go2_rgb_lidar/share/go2_rgb_lidar/config"
   local intr=${GSN_INTRINSICS:-$cfg/front_camera_intrinsics_measured_20261015.yaml}
   local ext=${GSN_EXTRINSICS:-$cfg/front_camera_extrinsics_nominal.yaml}
@@ -223,7 +237,9 @@ autoup() {  # [decoder] autonomous session (GSN_RUN = session folder). Starts th
   CAM_IFACE=$IFACE
   [ "$REHEARSAL" = 1 ] && CAM_IFACE=""
   echo "$decoder" > "$RUN/decoder"; echo "$intr" > "$RUN/intrinsics"; echo "$ext" > "$RUN/extrinsics"; echo "$latency" > "$RUN/latency_s"
-  start safety ros2 launch go2_autolab autolab_safety.launch.py ${GSN_AUTOLAB_LAUNCH_ARGS:-}
+  echo "$mode" > "$RUN/motion"
+  # shellcheck disable=SC2086
+  start safety ros2 launch go2_autolab autolab_safety.launch.py "dry_run:=$dry" ${GSN_AUTOLAB_LAUNCH_ARGS:-}
   sleep 5
   cam_depth_up "$decoder" "$latency" "$intr" "$ext" "$cfg"
   kill -0 "$(cat "$RUN/pids/safety")" 2>/dev/null || { echo "autoup: safety layer exited (logs/safety.log)"; return 1; }
@@ -254,10 +270,30 @@ autolab() {  # runner args...: the session runner in the foreground (run_lab.sh 
   exec python3 "$LAB/bin/autolab/autolab_runner.py" --root "$LAB/sessions" "$@"
 }
 
+owned_group() {  # pgid: true if a live process of that group runs from our workspace, the lab folder, or the
+  # MOSAIC install this run sourced. A pidfile that survived a reboot can name a reused pid: never signal that.
+  local g=$1 d c m="" ok=1
+  [[ "$g" =~ ^[0-9]+$ ]] || return 1
+  [ -f "$RUN/mosaic_setup" ] && m=$(dirname "$(cat "$RUN/mosaic_setup")")
+  for d in /proc/[0-9]*; do
+    [ "$(sed 's/.*) //' "$d/stat" 2>/dev/null | awk '{print $3}')" = "$g" ] || continue   # pgrp (comm may hold spaces)
+    c=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+    case "$c" in *"$WS/install/"*|*"$LAB/"*) ok=0; break ;; esac
+    [ -n "$m" ] && case "$c" in *"$m/"*) ok=0; break ;; esac
+  done
+  return $ok
+}
+
 down() {
+  local f g
   for f in "$RUN"/pids/*; do
     [ -f "$f" ] || continue
-    kill -INT -- "-$(cat "$f")" 2>/dev/null
+    g=$(cat "$f")
+    if owned_group "$g"; then
+      kill -INT -- "-$g" 2>/dev/null
+    else
+      echo "down: $(basename "$f") pid $g is not ours (exited, or reused after a reboot): not signalled"
+    fi
     rm -f "$f"
   done
   sleep 3

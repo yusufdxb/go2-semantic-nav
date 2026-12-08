@@ -318,7 +318,9 @@ autonomous() {
   else
     sess=$(date -u +%Y%m%dT%H%M%SZ)
     step "start session $sess"
-    auto_start "$sess" --session "$sess" ${stages:+--stages "$stages"} $dry --commit "$COMMIT"
+    # --motion live: the bridge runs with dry_run:=false (the runner verifies what the bridge reports).
+    # --dry-run is separate: preflight only, nothing started, no request sent.
+    auto_start "$sess" --session "$sess" ${stages:+--stages "$stages"} $dry --motion live --commit "$COMMIT"
   fi
   auto_follow "$sess" || rc=$?
   step "pull results"; auto_pull "$sess" || true

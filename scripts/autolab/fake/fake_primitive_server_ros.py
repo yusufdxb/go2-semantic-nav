@@ -22,6 +22,7 @@ def main():
     odom_pub = n.create_publisher(Odometry, "/odom", 10)
     g_pub = n.create_publisher(String, "/mosaic/guardian/status", 10)
     b_pub = n.create_publisher(String, "/mosaic/go2/bridge_status", 10)
+    s_pub = n.create_publisher(String, "/gsn/autolab/primitive_status", 10)
 
     def on_hb(_m):
         st["hb"] = time.monotonic()
@@ -66,7 +67,9 @@ def main():
 
     def status():
         g_pub.publish(String(data=json.dumps({"v": 1, "state": "UNBOUND", "bound_token": None, "fires": 0})))
-        b_pub.publish(String(data=json.dumps({"estopped": False, "inhibited": False, "dry_run": True})))
+        b_pub.publish(String(data=json.dumps({"estopped": False, "inhibited": False, "dry_run": True,
+                                              "rearm_required": False, "estop_latched": False})))
+        s_pub.publish(String(data=json.dumps({"v": 1, "busy": False, "active_id": None})))
     n.create_timer(0.02, odom)
     n.create_timer(0.5, status)
     print("fake_primitive_server ready", flush=True)

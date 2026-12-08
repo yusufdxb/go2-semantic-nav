@@ -30,6 +30,8 @@ def main():
     ap.add_argument("tool", choices=["calibrate", "latency"])
     ap.add_argument("--session", required=True)
     ap.add_argument("--intrinsics", default="")
+    ap.add_argument("--segments", nargs="+", default=None)
+    ap.add_argument("--final", action="store_true")
     a = ap.parse_args()
     sp = json.load(open(os.path.join(a.session, "split.json")))
     script = os.environ["FAKE_TOOL_SCRIPT"]
@@ -60,8 +62,11 @@ def main():
            "fit_turns": [t["segment"] for t in seq["turns"] if t["split"] == "fit"],
            "heldout_turns": [t["segment"] for t in seq["turns"] if t["split"] == "heldout"],
            "fit_lag_ms": 41.0, "heldout_lag_ms": 44.0}
-    for t in seq["turns"]:
-        if not os.path.isdir(os.path.join(a.session, "capture", t["segment"])):
+    segs = a.segments or [t["segment"] for t in seq["turns"]]
+    if a.segments and sorted(a.segments) != sorted(t["segment"] for t in seq["turns"]):
+        return 97          # the runner must pass exactly the active sequence's turns
+    for sg in segs:
+        if not os.path.isdir(os.path.join(a.session, "capture", sg)):
             return 98
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(rep, f)

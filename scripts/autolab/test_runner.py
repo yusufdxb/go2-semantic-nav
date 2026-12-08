@@ -201,7 +201,8 @@ def test_safety_never_cleared_locks_motion_still_stages_run(env):
     assert st[2] == "failed" and "safety" in r.stage(2)["reason"]
     assert st[3] == "failed" and "locked" in r.stage(3)["reason"]
     assert st[4] == "skipped" and st[5] == "skipped"
-    assert st[7] == "passed"
+    # clockab needs the robot sat before the safety layer stops: no sit while motion is locked, so no A/B
+    assert st[7] == "failed" and "locked" in r.stage(7)["reason"]
     reqs = fakes.read(env.world)["requests"]
     i = next(k for k, q in enumerate(reqs) if not q["ok"])
     assert len(reqs) == i + 1     # not one request after the e-stop
@@ -349,3 +350,107 @@ def test_parse_stages():
     assert R.parse_stages(None) == list(range(8))
     with pytest.raises(ValueError):
         R.parse_stages("11")
+
+
+# ---------------------------------------------------------------- review fixes (B to E)
+
+def test_motion_mode_verified_from_the_bridge(env):
+    r = env.runner(stages=[0, 1], sid="D")
+    r.run()
+    mm = [e for e in ledger(r) if e["kind"] == "motion_mode"]
+    assert statuses(r)[1] == "passed" and mm[-1]["intended"] == "dry" and mm[-1]["observed_bridge_dry_run"] is True
+    r = env.runner(stages=[0, 1], sid="L", motion="live")
+    r.run()
+    mm = [e for e in ledger(r) if e["kind"] == "motion_mode"]
+    assert statuses(r)[1] == "passed" and mm[-1]["observed_bridge_dry_run"] is False
+    with fakes.world(env.world) as w:      # bridge ignores the requested mode: bringup must fail, not move
+        w["force_bridge_dry_run"] = True
+    r = env.runner(stages=[0, 1, 2], sid="M", motion="live")
+    r.run()
+    mm = [e for e in ledger(r) if e["kind"] == "motion_mode"]
+    assert mm[-1]["observed_bridge_dry_run"] is True       # what the bridge reported, not the intent
+    assert statuses(r)[1] == "failed" and "dry_run=True" in r.stage(1)["reason"]
+    assert not [q for q in fakes.read(env.world)["requests"] if q["id"].startswith("s2")]
+
+
+def test_mosaic_relay_named_like_go2_localization_is_not_a_second_relay(env):
+    fakes.make_world(env.world, procs=[
+        "/home/unitree/mosaic_ws/install/mosaic_go2_state/lib/mosaic_go2_state/mosaic_go2_state_relay "
+        "--ros-args -r __node:=go2_state_relay_node"])
+    r = env.runner(stages=[0], sid="R1")
+    r.run()
+    assert statuses(r)[0] == "passed"
+    fakes.make_world(env.world, procs=[
+        "/home/unitree/gsn_ws/install/go2_localization/lib/go2_localization/go2_state_relay_node --ros-args"])
+    r = env.runner(stages=[0], sid="R2")
+    r.run()
+    assert statuses(r)[0] == "failed" and "single relay" in r.stage(0)["reason"]
+
+
+def test_processes_in_our_pidfiles_are_ours(env, tmp_path):
+    from transport import SystemProbe
+    p = subprocess.Popen(["bash", "-c", 'exec -a "x/go2_localization/relay" sleep 30'], start_new_session=True)
+    try:
+        time.sleep(0.3)
+        r = env.runner(stages=[0], sid="P1")
+        r.probe = SystemProbe()
+        rep = {c["check"]: c["result"] for c in r.preflight_checks()}
+        assert rep["single relay"] == "FAIL"
+        with open(os.path.join(r.sdir, "pids", "relay"), "w") as f:
+            f.write(str(p.pid))
+        rep = {c["check"]: c["result"] for c in r.preflight_checks()}
+        assert rep["single relay"] == "PASS"
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_geofence_origin_published_and_kept_after_odom_jump(env):
+    fakes.make_world(env.world, jump_after={"s2-H3": [0.5, 0.0, 0.0]})
+    r = env.runner()
+    r.run()
+    w = fakes.read(env.world)
+    o = r.s["origin"]
+    assert w["geofence_origin"] == {"v": 1, "session": "S1", "x": o[0], "y": o[1], "yaw": o[2]}
+    assert o == pytest.approx(list(fakes.DEFAULT_WORLD["pose"]))      # origin never moved
+    st = statuses(r)
+    assert st[2] == "passed" and st[3] == "passed" and st[7] == "passed"
+    assert st[4] == "failed" and "translation refused" in r.stage(4)["reason"]
+    assert st[5] == "skipped"
+    led = ledger(r)
+    i_jump = next(i for i, e in enumerate(led) if e["kind"] == "odom_jump")
+    assert not [e for e in led[i_jump:] if e["kind"] == "motion_request" and e["req"]["kind"] in ("walk", "backup")]
+
+
+def test_no_result_waits_for_server_idle_before_anything(env):
+    fakes.make_world(env.world, drop_result_on=["s2-H2"], drop_busy_s=1.0)
+    r = env.runner(stages=[0, 1, 2], result_cancel_s=0.1, result_release_s=0.1, result_margin_s=0.1)
+    r.run()
+    assert statuses(r)[2] == "passed"
+    kinds = [e["kind"] for e in ledger(r)]
+    assert "no_result" in kinds and "server_busy_wait" in kinds and "paused_safety" in kinds
+    reqs = fakes.read(env.world)["requests"]
+    assert not [q for q in reqs if q["sent_while_busy"]]
+
+
+def test_safety_clear_requires_rearm_and_latch_false(env):
+    r = env.runner(stages=[0])
+    assert r.safety_clear()
+    for k in ("rearm_required", "estop_latched"):
+        with fakes.world(env.world) as w:
+            w[k] = True
+        assert not r.safety_clear()
+        with fakes.world(env.world) as w:
+            w[k] = False
+    assert r.safety_clear()
+
+
+def test_motion_budget_derived_from_planned_legs(env):
+    r = env.runner(stages=[0, 1, 2, 4])
+    r.run()
+    assert statuses(r)[4] == "passed"
+    mb = [e for e in ledger(r) if e["kind"] == "motion_budget" and e["stage"] == 4]
+    assert mb and mb[0]["viewpoints"] == P.INITIAL_VIEWPOINTS
+    assert mb[0]["budget"] == min(R.MOTION_CEILING[4], math.ceil(R.LEG_FACTOR * mb[0]["planned_legs"])
+                                  + R.PER_VIEW_EXTRA * P.INITIAL_VIEWPOINTS)
+    assert r.stage(4)["motions"] <= r.stage(4)["motion_budget"] <= R.MOTION_CEILING[4]

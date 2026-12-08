@@ -49,17 +49,32 @@ STAGES = {  # number: (name, needs, robot, budget)  budget: attempts / motions /
     4: ("viewpoints", [2], "walks", {"attempts": 2, "motions": 160, "wall_s": 2400}),
     5: ("calibrate", [4], "still", {"attempts": 2, "motions": 160, "wall_s": 5400}),
     6: ("evaluate", [5], "still", {"attempts": 2, "motions": 0, "wall_s": 900}),
-    7: ("clockab", [1], "still", {"attempts": 1, "motions": 0, "wall_s": 1500}),
+    7: ("clockab", [1], "still", {"attempts": 1, "motions": 1, "wall_s": 1500}),   # 1 motion: sit before the A/B
     8: ("mapping", [6], "walks", {"attempts": 1, "motions": 0, "wall_s": 60}),
     9: ("grounding", [8], "still", {"attempts": 1, "motions": 0, "wall_s": 60}),
     10: ("semantic_nav", [9], "nav", {"attempts": 1, "motions": 0, "wall_s": 60}),
 }
 LATE_STAGES = (8, 9, 10)
+# Stages 4 and 5 walk to planned viewpoints. Their motion budget is derived from the planned legs when a
+# round is planned: ceil(LEG_FACTOR * planned legs) + PER_VIEW_EXTRA * viewpoints (re-plans from the
+# measured pose, a stand after a cleared safety stop), and never above the hard ceiling below. The
+# STAGES value is only the fallback before any plan exists.
+LEG_FACTOR = 1.5
+PER_VIEW_EXTRA = 3
+MOTION_CEILING = {4: 450, 5: 250}
+TRANSLATION_STAGES = (4, 5, 8, 10)   # need walks: refused once odometry jumped or was reset
+ODOM_JUMP_M = 0.3                    # pose change while the robot is still that counts as an odometry jump
+ODOM_JUMP_RAD = 0.3
+RESULT_CANCEL_S = 6.0                # server: deadline, then cancel (<= 6 s), then lease release (<= 6 s)
+RESULT_RELEASE_S = 6.0
+RESULT_MARGIN_S = 3.0
 DONE = ("passed", "failed", "skipped")
 SAFETY_REFUSAL = re.compile(r"geofence|limit|busy|invalid|reject|unknown kind|not enabled", re.I)
 CLOCK_MIN_UNIX = 1767225600   # 2026-01-01: the Orin has no RTC and boots at 1970 unless run_lab.sh set it
 GROOT_PATTERNS = ("mosaic_node", "mosaic_bt_runner", "groot_system.launch")
-SECOND_RELAY_PATTERNS = ("go2_state_relay_node",)   # go2_localization's relay; autonomous uses MOSAIC's
+# go2_localization's relay, recognised by its package path / `ros2 run go2_localization`; the node NAME
+# go2_state_relay_node is also used by the MOSAIC relay in autolab_safety.launch.py, so never match on it.
+SECOND_RELAY_RE = re.compile(r"(^|[\s/])go2_localization([\s/]|$)")
 
 
 @dataclass
@@ -97,6 +112,11 @@ class Config:
     base_height_m: float = 0.30
     settle_s: float = 1.0             # still time before a static segment and around a latency turn
     enable_late_stages: bool = False
+    motion: str = "dry"               # live | dry: dry_run:=true|false for the bridge; run_lab.sh autonomous => live
+    result_cancel_s: float = RESULT_CANCEL_S
+    result_release_s: float = RESULT_RELEASE_S
+    result_margin_s: float = RESULT_MARGIN_S
+    busy_wait_s: float = 60.0         # after "no result": wait for primitive_status busy=false before anything else
     tool_timeout_s: float = 3600.0
     poll_s: float = 0.05
 
@@ -218,6 +238,7 @@ class Runner:
         self.s = {"v": 1, "session": sid, "created": utc(), "state": "RUNNING", "dry_run": dry_run,
                   "stages_selected": stages, "origin": None, "last_pose_odom": None, "pause_used_s": 0.0,
                   "safety_locked": False, "needs_stand": False, "resumes": 0,
+                  "motion": self.cfg.motion, "translation_locked": None,
                   "stages": {str(n): {"name": STAGES[n][0], "status": "pending", "attempts": 0, "motions": 0,
                                       "wall_s": 0.0, "steps": {}, "running_step": None, "reason": None}
                              for n in STAGES}}
@@ -258,20 +279,47 @@ class Runner:
         raise StageFailed("no odometry (/odom) within %.0f s" % timeout)
 
     def establish_origin(self) -> None:
+        """Bringup and every resume: set (first time) or keep the origin, publish it for the server's geofence.
+
+        The origin never moves. If odometry jumped or was reset while the runner was away, translations are
+        refused for the rest of the session (turns and static stages go on); that is ledgered."""
         p = self.pose_now()
         if self.s.get("origin") is None:
             self.s["origin"] = list(p)
             self.ledger.append("origin", origin_odom=list(p), why="session start pose = geofence origin")
         else:
-            last = self.s.get("last_pose_odom")
-            if last is not None and math.hypot(p[0] - last[0], p[1] - last[1]) > 0.5 and math.hypot(p[0], p[1]) < 0.05:
-                self.ledger.append("odom_reset", previous_origin=self.s["origin"], last_pose=last, now=list(p),
-                                   why="odometry was reset: the geofence origin becomes the current pose")
-                self.s["origin"] = list(p)
-            else:
-                self.ledger.append("origin_kept", origin_odom=self.s["origin"], now=list(p))
+            self.check_odom_jump("resume", p)
+            self.ledger.append("origin_kept", origin_odom=self.s["origin"], now=list(p))
         self.s["last_pose_odom"] = list(p)
         self.save()
+        self.publish_origin()
+
+    def publish_origin(self) -> None:
+        o = self.s["origin"]
+        msg = {"v": 1, "session": self.s["session"], "x": o[0], "y": o[1], "yaw": o[2]}
+        self.tx.publish_origin(msg)
+        self.ledger.append("geofence_origin_published", **msg)
+
+    def check_odom_jump(self, where: str, p=None) -> bool:
+        """Robot still since the last pose: a change > 0.3 m / 0.3 rad is an odometry jump or reset."""
+        last = self.s.get("last_pose_odom")
+        p = p if p is not None else self.tx.pose()
+        if last is None or p is None:
+            return False
+        dxy = math.hypot(p[0] - last[0], p[1] - last[1])
+        dyaw = abs(P.wrap(p[2] - last[2]))
+        if dxy <= ODOM_JUMP_M and dyaw <= ODOM_JUMP_RAD:
+            return False
+        reason = (f"odometry jump/reset at {where}: {dxy:.2f} m, {dyaw:.2f} rad while still "
+                  f"(last {[round(x, 3) for x in last]}, now {[round(x, 3) for x in p]})")
+        if not self.s.get("translation_locked"):
+            self.s["translation_locked"] = reason
+            self.save()
+            self.ledger.append("odom_jump", where=where, last_pose=last, now=list(p), origin_kept=self.s["origin"],
+                               why="origin NOT moved; translations refused for the rest of the session")
+        self.s["last_pose_odom"] = list(p)
+        self.save()
+        return True
 
     # ---------------------------------------------------------------- safety
     def safety_clear(self) -> bool:
@@ -281,6 +329,13 @@ class Runner:
             return False
         if b.get("estopped") is not False or b.get("inhibited") is True:
             return False
+        if b.get("rearm_required") is not False or b.get("estop_latched") is not False:
+            return False
+        st = self.tx.primitive_status()
+        if st is not None:
+            for k in ("estopped", "rearm_required", "estop_latched"):
+                if st.get(k) is True or (isinstance(st.get("bridge"), dict) and st["bridge"].get(k) is True):
+                    return False
         if g is not None and str(g.get("state", "")).upper() in ("FIRED", "TRIPPED"):
             return False
         return True
@@ -334,12 +389,16 @@ class Runner:
             raise StageFailed(f"motor temperature {low['motor_max_c']} C above {self.cfg.max_motor_c} C")
         if self.cfg.require_battery and low.get("soc") is None:
             raise StageFailed("battery unknown and require_battery is set")
+        self.check_odom_jump(f"stage {st_n} step {step}")
+        if kind in ("walk", "backup", "nav_goal") and self.s.get("translation_locked"):
+            raise StageFailed(f"translation refused: {self.s['translation_locked']}")
+        self.wait_not_busy(f"before {kind}")
         if self.s.get("needs_stand") and kind != "stand":
             self.s["needs_stand"] = False
             self.save()
             self.motion(st_n, step, "stand")
-        if st["motions"] >= STAGES[st_n][3]["motions"]:
-            raise StageFailed(f"motion budget {STAGES[st_n][3]['motions']} used up")
+        if st["motions"] >= self.motion_budget(st_n):
+            raise StageFailed(f"motion budget {self.motion_budget(st_n)} used up")
         if kind == "walk" and self.s.get("origin") is not None:   # local geofence check before the server's
             x, y, yaw = self.to_origin(self.pose_now())
             ex, ey, _ = P.predicted_end((x, y, yaw), [{"kind": kind, "args": args}])
@@ -354,7 +413,8 @@ class Runner:
         self.save()
         self.ledger.append("motion_request", stage=st_n, step=step, req=req)
         self.tx.send(req)
-        t_end = time.monotonic() + deadline + 5.0
+        wait_s = deadline + self.cfg.result_cancel_s + self.cfg.result_release_s + self.cfg.result_margin_s
+        t_end = time.monotonic() + wait_s
         res = None
         while time.monotonic() < t_end:
             res = self.tx.result(rid)
@@ -367,13 +427,54 @@ class Runner:
             self.s["last_pose_odom"] = list(p)
             self.save()
         if res is None:
-            raise SafetyPause(f"no result for {rid} within {deadline + 5:.0f} s")
+            self.ledger.append("no_result", id=rid, waited_s=round(wait_s, 1))
+            self.wait_not_busy(f"no result for {rid}")
+            raise SafetyPause(f"no result for {rid} within {wait_s:.0f} s")
         if not res.get("ok"):
             reason = str(res.get("reason", ""))
             if SAFETY_REFUSAL.search(reason) and not re.search(r"estop|e-stop|guardian|shield|lease", reason, re.I):
                 raise MotionRefused(reason)
             raise SafetyPause(reason or "primitive failed without a reason")
         return res
+
+    def motion_budget(self, st_n: int) -> int:
+        return int(self.stage(st_n).get("motion_budget") or STAGES[st_n][3]["motions"])
+
+    def wait_not_busy(self, why: str) -> None:
+        """Never send while the server still runs a primitive (a lost result, a runner restarted mid-primitive)."""
+        t_end = time.monotonic() + self.cfg.busy_wait_s
+        logged = False
+        while True:
+            st = self.tx.primitive_status()
+            if st is None or not st.get("busy"):
+                return
+            if not logged:
+                self.ledger.append("server_busy_wait", why=why, active_id=st.get("active_id"))
+                logged = True
+            if time.monotonic() > t_end:
+                raise SafetyPause(f"primitive_server still busy with {st.get('active_id')} after {self.cfg.busy_wait_s:.0f} s")
+            self.tick(0.2)
+
+    def add_motion_budget(self, st_n: int, vps: list) -> None:
+        """Derive the stage's motion budget from the planned legs (chained through the round), capped."""
+        pose = (0.0, 0.0, 0.0)
+        if self.s.get("origin") is not None and self.tx.pose() is not None:
+            pose = self.to_origin(self.tx.pose())
+        legs = 0
+        obst = self.obstacles()
+        for d in vps:
+            vp = P.Viewpoint(**{k: d[k] for k in P.Viewpoint.__dataclass_fields__})
+            reqs = P.legs_to(pose, vp, obst)
+            legs += len(reqs)
+            pose = P.predicted_end(pose, reqs)
+        st = self.stage(st_n)
+        derived = math.ceil(LEG_FACTOR * legs) + PER_VIEW_EXTRA * len(vps)
+        base = st.get("motion_budget") or 0
+        new = min(MOTION_CEILING.get(st_n, 10 ** 6), base + derived)
+        st["motion_budget"] = new
+        self.save()
+        self.ledger.append("motion_budget", stage=st_n, planned_legs=legs, viewpoints=len(vps), derived=derived,
+                           budget=new, ceiling=MOTION_CEILING.get(st_n))
 
     def go_to(self, st_n: int, step: str, vp: P.Viewpoint) -> None:
         obstacles = self.obstacles()
@@ -608,7 +709,8 @@ class Runner:
         groot = [c[:120] for c in cmds if any(p in c for p in GROOT_PATTERNS)]
         put("no GROOT/MOSAIC orchestration", not groot,
             "none running" if not groot else f"refusing to start, never stopping them: {groot}")
-        relay2 = [c[:120] for c in cmds if any(p in c for p in SECOND_RELAY_PATTERNS)]
+        ours = self.our_cmdlines()
+        relay2 = [c[:120] for c in cmds if SECOND_RELAY_RE.search(c) and c not in ours]
         put("single relay", not relay2, "no go2_localization relay" if not relay2 else
             f"go2_localization relay running (autonomous mode uses the MOSAIC relay only): {relay2}")
         g = self.tx.guardian()
@@ -636,6 +738,35 @@ class Runner:
             self.ledger.append("preflight_check", **c)
         return out
 
+    def our_cmdlines(self) -> set:
+        """Command lines of processes in our own pidfile process groups (this session's pids/)."""
+        groups = set()
+        for f in (os.listdir(os.path.join(self.sdir, "pids")) if os.path.isdir(os.path.join(self.sdir, "pids")) else []):
+            try:
+                groups.add(int(open(os.path.join(self.sdir, "pids", f)).read().strip()))
+            except (OSError, ValueError):
+                continue
+        return {c for pid, pgid, c in self.probe.procs() if pgid in groups or pid in groups}
+
+    def verify_motion_mode(self, n: int) -> dict:
+        """The bridge must REPORT the intended mode; the ledger records what it reports, not the intent."""
+        want_dry = self.s.get("motion", self.cfg.motion) != "live"
+        t_end = time.monotonic() + 15.0
+        b = None
+        while time.monotonic() < t_end:
+            b = self.tx.bridge()
+            if b is not None and "dry_run" in b:
+                break
+            self.tick(0.2)
+        observed = None if b is None else b.get("dry_run")
+        self.ledger.append("motion_mode", intended="dry" if want_dry else "live", observed_bridge_dry_run=observed)
+        if observed is None:
+            raise StageFailed("bridge_status reports no dry_run: cannot verify the motion mode")
+        if bool(observed) != want_dry:
+            raise StageFailed(f"bridge dry_run={observed} but the session asked for motion "
+                              f"{'dry' if want_dry else 'live'}")
+        return {"intended": "dry" if want_dry else "live", "observed_bridge_dry_run": observed}
+
     def st1_bringup(self, n: int) -> str:
         self.step(n, "start", lambda: self.bringup.start())
         h = self.step(n, "health", self.bringup.health)
@@ -643,6 +774,7 @@ class Runner:
             self.stage(n)["steps"].pop("start", None)
             self.stage(n)["steps"].pop("health", None)
             raise StageFailed("bringup unhealthy: " + "; ".join(h["reasons"]))
+        self.step(n, "motion_mode", lambda: self.verify_motion_mode(n))
         self.step(n, "origin", lambda: (self.establish_origin(), {"origin": self.s["origin"]})[1])
         self.step(n, "stand", lambda: self.motion(n, "stand", "stand"))
         return "bringup ok"
@@ -759,6 +891,7 @@ class Runner:
                 sv["scores"], sv["features"], np.array(sv["ranges"]), count, existing, round_no=round_no,
                 weak_axes=weak_axes, geofence_m=self.cfg.geofence_m, obstacles=obst))
             self.add_viewpoints(vps)     # split.json first, then any capture
+            self.add_motion_budget(n, [v.to_dict() for v in vps])
             self.ledger.append("plan", stage=n, round=round_no, weak_axes=weak_axes,
                                viewpoints=[v.to_dict() for v in vps])
             return [v.to_dict() for v in vps]
@@ -925,6 +1058,9 @@ class Runner:
                 if not ok:
                     self.finish(n, "skipped", f"prerequisite not met: {why}")
                     continue
+                if n in TRANSLATION_STAGES and self.s.get("translation_locked"):
+                    self.finish(n, "failed", f"translation refused: {self.s['translation_locked']}")
+                    continue
                 if resume and not ensured and n not in (0, 1, 7) and 1 in self._deps(n):
                     ensured = True
                     self.ensure_bringup()
@@ -1032,7 +1168,8 @@ class ProcBringup:
         self.r = runner
 
     def start(self) -> dict:
-        rc = self.r.run_tool(1, "bringup", self.r.cfg.bringup_cmd)
+        mode = self.r.s.get("motion", self.r.cfg.motion)
+        rc = self.r.run_tool(1, "bringup", self.r.cfg.bringup_cmd + [mode])
         if rc != 0:
             raise StageFailed(f"bringup command rc={rc} (logs/bringup.log)")
         return {"rc": rc, "intrinsics": self.r.run_file("intrinsics"), "extrinsics": self.r.run_file("extrinsics")}
@@ -1069,11 +1206,14 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="preflight only (read-only); later stages listed, not run")
     ap.add_argument("--config", help="JSON overrides for Config")
     ap.add_argument("--enable-late-stages", action="store_true", help="stages 8-10 (also need stage 6 passed)")
+    ap.add_argument("--motion", choices=["live", "dry"], default=None,
+                    help="bridge dry_run:=false (live) or true (dry); new sessions only, default dry. "
+                         "Independent of --dry-run, which stops after preflight")
     ap.add_argument("--commit", default=None)
     ap.add_argument("--transport", choices=["ros", "fake"], default="ros")
     ap.add_argument("--fake-world", help="fake transport world file (tests / desk rehearsal)")
     a = ap.parse_args(argv)
-    cfg = Config.load(a.config, commit=a.commit, enable_late_stages=a.enable_late_stages or None)
+    cfg = Config.load(a.config, commit=a.commit, enable_late_stages=a.enable_late_stages or None, motion=a.motion)
     sid = a.resume or a.session or datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     sdir = os.path.join(os.path.expanduser(a.root), sid)
     if a.resume and not os.path.exists(os.path.join(sdir, "session.json")):
@@ -1095,6 +1235,10 @@ def main(argv=None) -> int:
             pass
     with open(pidf, "w") as f:
         f.write(str(os.getpid()))
+    active = os.path.join(os.path.expanduser(a.root), "active")   # jetson_lab.sh down finds our pidfiles here
+    tmp_link = f"{active}.tmp{os.getpid()}"
+    os.symlink(sdir, tmp_link)
+    os.replace(tmp_link, active)
     if a.transport == "fake":
         from fakes import FakeTransport, FakeProbe, FakeBringup
         tx = FakeTransport(a.fake_world)
@@ -1109,6 +1253,9 @@ def main(argv=None) -> int:
     try:
         if a.resume:
             runner.load_session()
+            if a.motion and a.motion != runner.s.get("motion"):
+                runner.ledger.append("motion_arg_ignored", asked=a.motion, session=runner.s.get("motion"),
+                                     why="the motion mode is fixed when the session starts")
             if a.enable_late_stages:
                 runner.cfg.enable_late_stages = True
         else:
