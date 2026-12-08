@@ -50,7 +50,7 @@ STAGES = {  # number: (name, needs, robot, budget)  budget: attempts / motions /
     4: ("viewpoints", [2], "walks", {"attempts": 2, "motions": 160, "wall_s": 2400}),
     5: ("calibrate", [4], "still", {"attempts": 2, "motions": 160, "wall_s": 5400}),
     6: ("evaluate", [5], "still", {"attempts": 2, "motions": 0, "wall_s": 900}),
-    7: ("clockab", [1], "still", {"attempts": 1, "motions": 1, "wall_s": 1500}),   # 1 motion: sit before the A/B
+    7: ("clockab", [1], "still", {"attempts": 1, "motions": 3, "wall_s": 1500}),   # 1 motion: sit before the A/B
     8: ("mapping", [6], "walks", {"attempts": 1, "motions": 0, "wall_s": 60}),
     9: ("grounding", [8], "still", {"attempts": 1, "motions": 0, "wall_s": 60}),
     10: ("semantic_nav", [9], "nav", {"attempts": 1, "motions": 0, "wall_s": 60}),
