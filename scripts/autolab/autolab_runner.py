@@ -117,6 +117,7 @@ class Config:
     result_release_s: float = RESULT_RELEASE_S
     result_margin_s: float = RESULT_MARGIN_S
     busy_wait_s: float = 60.0         # after "no result": wait for primitive_status busy=false before anything else
+    bound_wait_s: float = 10.0        # before a request: server bound to this session with a fresh heartbeat
     tool_timeout_s: float = 3600.0
     poll_s: float = 0.05
 
@@ -401,6 +402,7 @@ class Runner:
         if kind in ("walk", "backup", "nav_goal") and self.s.get("translation_locked"):
             raise StageFailed(f"translation refused: {self.s['translation_locked']}")
         self.wait_not_busy(f"before {kind}")
+        self.wait_server_bound(f"before {kind}")
         if self.s.get("needs_stand") and kind != "stand":
             self.s["needs_stand"] = False
             self.save()
@@ -462,6 +464,35 @@ class Runner:
             if time.monotonic() > t_end:
                 raise SafetyPause(f"primitive_server still busy with {st.get('active_id')} after {self.cfg.busy_wait_s:.0f} s")
             self.tick(0.2)
+
+    def wait_server_bound(self, why: str) -> None:
+        """Never send before the server holds THIS session's origin and a fresh heartbeat from it.
+
+        An origin message rebinds the server's heartbeat and resets it; a request sent in the next few
+        tens of ms is rejected `heartbeat_stale` (first live session 20261208T005800Z). The server's
+        status is the only authority; without a status topic (fakes), nothing to wait for.
+        """
+        t_end = time.monotonic() + self.cfg.bound_wait_s
+        logged = False
+        while True:
+            st = self.tx.primitive_status()
+            if st is None or "heartbeat_age_s" not in st:   # no status topic, or a status without heartbeat info
+                return
+            age = st.get("heartbeat_age_s")
+            gf = st.get("geofence") or {}
+            ok = (st.get("session") == self.s["session"] and st.get("session_bound") is not False
+                  and age is not None and age < 1.0
+                  and (gf.get("session") in (None, self.s["session"])))
+            if ok:
+                return
+            if not logged:
+                self.ledger.append("server_bound_wait", why=why, session=st.get("session"),
+                                   heartbeat_age_s=age, geofence_session=gf.get("session"))
+                logged = True
+            if time.monotonic() > t_end:
+                raise StageFailed(f"primitive_server not bound to session {self.s['session']} with a fresh heartbeat "
+                                  f"after {self.cfg.bound_wait_s:.0f} s (session {st.get('session')}, age {age})")
+            self.tick(0.1)
 
     def add_motion_budget(self, st_n: int, vps: list) -> None:
         """Derive the stage's motion budget from the planned legs (chained through the round), capped."""
