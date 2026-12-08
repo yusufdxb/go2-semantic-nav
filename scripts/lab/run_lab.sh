@@ -199,8 +199,25 @@ clock() {  # the robot computer has no battery-backed RTC and no internet: it bo
 # only to give rsync an address. LabLink exit 6 (host-key mismatch) is a security stop.
 ORIN=${ORIN_DEVICE:-orin}
 ORIN_USER=${ORIN_USER:-unitree}
-lx() { lablink exec --timeout "${LX_TIMEOUT:-60}" "$ORIN" "$*"; }
-lab_rs() { rsync -az -e "ssh -o BatchMode=yes" "$@"; }
+# Fallback transport, only when LabLink itself cannot reach the robot computer (red after `lablink discover`)
+# but a jump route exists: GSN_SSH_CONFIG names an ssh config whose host GSN_SSH_HOST pins the robot computer's
+# host key (StrictHostKeyChecking yes, the key LabLink pinned). The reason is printed and kept in the log.
+GSN_SSH_CONFIG=${GSN_SSH_CONFIG:-}
+GSN_SSH_HOST=${GSN_SSH_HOST:-}
+if [ -n "$GSN_SSH_CONFIG" ]; then
+  lx() { timeout "${LX_TIMEOUT:-60}" ssh -F "$GSN_SSH_CONFIG" "$GSN_SSH_HOST" "$*"; }
+  lab_rs() { rsync -az -e "ssh -F $GSN_SSH_CONFIG" "$@"; }
+else
+  lx() { lablink exec --timeout "${LX_TIMEOUT:-60}" "$ORIN" "$*"; }
+  lab_rs() { rsync -az -e "ssh -o BatchMode=yes" "$@"; }
+fi
+orin_dst() {  # rsync destination prefix for the robot computer
+  if [ -n "$GSN_SSH_CONFIG" ]; then echo "$GSN_SSH_HOST"; return; fi
+  local addr rc=0
+  addr=$(lablink resolve "$ORIN") || rc=$?
+  [ "$rc" = 0 ] && [ -n "$addr" ] || { echo "lablink resolve $ORIN failed (exit $rc)" >&2; return "${rc:-5}"; }
+  echo "$ORIN_USER@$addr"
+}
 
 lablink_preflight() {
   command -v lablink >/dev/null || { echo "lablink not installed: stop (no raw ssh fallback in autonomous mode)"; exit 3; }
@@ -230,10 +247,8 @@ auto_clock() {  # the robot computer has no RTC and no internet
 }
 
 auto_deploy() {
-  local addr rc=0
-  addr=$(lablink resolve "$ORIN") || rc=$?
-  [ "$rc" = 0 ] && [ -n "$addr" ] || { echo "lablink resolve $ORIN failed (exit $rc): stop"; exit "${rc:-5}"; }
-  local dst="$ORIN_USER@$addr"
+  local dst
+  dst=$(orin_dst) || { echo "no route to the robot computer: stop"; exit 5; }
   step "deploy (rsync over the LabLink-resolved address)"
   lx "mkdir -p ~/gsn_ws/src ~/gsn_lab/bin/autolab ~/gsn_lab/sessions ~/gsn_lab/repo/scripts ~/gsn_lab/repo/ros2_ws/src"
   local pkgs=() p
@@ -262,11 +277,11 @@ auto_start() {  # session, runner args...: detached, survives the control link
 
 auto_pull() {
   local sess=$1 addr dst="$LOCAL_RUNS/autolab/$1"
-  addr=$(lablink resolve "$ORIN") || { echo "pull: lablink resolve failed; results stay on the robot computer (~/gsn_lab/sessions/$sess)"; return 1; }
+  addr=$(orin_dst) || { echo "pull: no route; results stay on the robot computer (~/gsn_lab/sessions/$sess)"; return 1; }
   mkdir -p "$dst"
   lab_rs --include '*/' --include '*.yaml' --include '*.txt' --include '*.csv' --include '*.log' --include '*.json' \
       --include '*.jsonl' --include '*.png' --exclude 'frames/*' --exclude 'clouds/*' --exclude '*.npy' --exclude '*.jpg' \
-      "$ORIN_USER@$addr:gsn_lab/sessions/$sess/" "$dst/"
+      "$addr:gsn_lab/sessions/$sess/" "$dst/"
   ln -sfn "$dst" "$LOCAL_RUNS/autolab/latest"
   du -sh "$dst"
 }
@@ -308,7 +323,12 @@ autonomous() {
     esac
   done
   COMMIT=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
-  step "LabLink preflight"; lablink_preflight
+  if [ -n "$GSN_SSH_CONFIG" ]; then
+    step "transport: ssh -F $GSN_SSH_CONFIG $GSN_SSH_HOST (LabLink fallback: ${GSN_FALLBACK_REASON:-not given})"
+    lx "true" || { echo "fallback route does not answer: stop"; exit 5; }
+  else
+    step "LabLink preflight"; lablink_preflight
+  fi
   step "clock"; auto_clock
   [ "$deploy" = 1 ] && [ -z "$resume" ] && auto_deploy
   if [ -n "$resume" ]; then

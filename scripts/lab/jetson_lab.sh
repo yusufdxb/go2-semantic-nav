@@ -199,7 +199,7 @@ print(int(fps))")
 
 mosaic_env() {  # the deployed MOSAIC install (relay, Go2Robot, guardian), read-only; GSN_MOSAIC_SETUP overrides
   local m=${GSN_MOSAIC_SETUP:-}
-  [ -z "$m" ] && for c in "$HOME/mosaic_ws/install/setup.bash" "$HOME/mosaic-go2/install/setup.bash"; do
+  [ -z "$m" ] && for c in "$HOME/yusuf/MOSAIC_GROOT/mosaic-go2/install/setup.bash" "$HOME/mosaic_ws/install/setup.bash" "$HOME/mosaic-go2/install/setup.bash"; do
     [ -f "$c" ] && { m=$c; break; }
   done
   [ -n "$m" ] && [ -f "$m" ] || { echo "no MOSAIC install found (set GSN_MOSAIC_SETUP)"; return 1; }
