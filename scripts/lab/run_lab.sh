@@ -25,6 +25,11 @@
 #   run_lab.sh clockab [blocks]       NVDEC/VIC clock A/B, ~10 min after up, robot still; see
 #                                     docs/preregistration/nvdec-clock-latency.md
 #
+#   run_lab.sh autonomous [--resume SESSION] [--stages LIST] [--dry-run] [--no-deploy]
+#                                     autonomous session (docs/autonomous_lab.md): LabLink preflight, deploy,
+#                                     start the runner detached on the robot computer, follow its ledger,
+#                                     restart it with --resume if it died, pull results. LabLink only.
+#
 # Robot computer: the first answering address in JETSON_HOSTS (default the
 # GO2 payload's cable address 192.168.123.18; add the lab wifi address), or
 # JETSON_HOST to force one. BASE_STACK: checkout of the base navigation stack
@@ -188,8 +193,141 @@ clock() {  # the robot computer has no battery-backed RTC and no internet: it bo
   fi
 }
 
+
+# ---------------------------------------------------------------- autonomous (LabLink only)
+# Never raw ssh/sshpass or guessed addresses: `lablink exec orin` for commands, `lablink resolve orin`
+# only to give rsync an address. LabLink exit 6 (host-key mismatch) is a security stop.
+ORIN=${ORIN_DEVICE:-orin}
+ORIN_USER=${ORIN_USER:-unitree}
+lx() { lablink exec --timeout "${LX_TIMEOUT:-60}" "$ORIN" "$*"; }
+lab_rs() { rsync -az -e "ssh -o BatchMode=yes" "$@"; }
+
+lablink_preflight() {
+  command -v lablink >/dev/null || { echo "lablink not installed: stop (no raw ssh fallback in autonomous mode)"; exit 3; }
+  local rc=0 out
+  out=$(lablink doctor --json --expect "$ORIN" 2>&1) || rc=$?
+  case $rc in
+    0) echo "LabLink doctor: green" ;;
+    6) echo "LabLink: HOST-KEY MISMATCH for $ORIN. Security stop: not bypassing (no trust --replace, no raw ssh)."; exit 6 ;;
+    3) echo "LabLink daemon down (exit 3): stop"; exit 3 ;;
+    10) local s=0; lablink status "$ORIN" --json >/dev/null 2>&1 || s=$?
+        [ "$s" = 0 ] || { echo "LabLink doctor yellow and $ORIN is not green (status exit $s): stop"; echo "$out" | tail -20; exit 10; }
+        echo "LabLink doctor yellow (not $ORIN; $ORIN is green): continuing" ;;
+    *) echo "LabLink doctor exit $rc ($ORIN red/gray/unknown): stop"; echo "$out" | tail -20; exit "$rc" ;;
+  esac
+}
+
+auto_clock() {  # the robot computer has no RTC and no internet
+  local t drift
+  t=$(lx "date -u +%s") || { echo "clock: cannot read the robot computer clock"; exit 1; }
+  drift=$(( $(date -u +%s) - t )); drift=${drift#-}
+  if [ "$drift" -gt 2 ]; then
+    lx "echo $PW | sudo -S -p '' date -u -s '$(date -u '+%Y-%m-%d %H:%M:%S')' >/dev/null && date -u"
+    echo "clock: was ${drift}s off, set"
+  else
+    echo "clock: ok (${drift}s drift)"
+  fi
+}
+
+auto_deploy() {
+  local addr rc=0
+  addr=$(lablink resolve "$ORIN") || rc=$?
+  [ "$rc" = 0 ] && [ -n "$addr" ] || { echo "lablink resolve $ORIN failed (exit $rc): stop"; exit "${rc:-5}"; }
+  local dst="$ORIN_USER@$addr"
+  step "deploy (rsync over the LabLink-resolved address)"
+  lx "mkdir -p ~/gsn_ws/src ~/gsn_lab/bin/autolab ~/gsn_lab/sessions ~/gsn_lab/repo/scripts ~/gsn_lab/repo/ros2_ws/src"
+  local pkgs=() p
+  for p in go2_front_camera_cpp go2_rgb_lidar go2_semantic_msgs go2_open_vocab_detector go2_scene_graph \
+           go2_language_grounding go2_semantic_bringup go2_autolab; do
+    [ -d "$REPO/ros2_ws/src/$p" ] && pkgs+=("$REPO/ros2_ws/src/$p")
+  done
+  [ -d "$REPO/ros2_ws/src/go2_autolab" ] || echo "WARN: no ros2_ws/src/go2_autolab here (motion worker's package): bringup will fail"
+  lab_rs --delete --exclude build --exclude __pycache__ "${pkgs[@]}" "$dst:gsn_ws/src/"
+  lab_rs "$REPO/scripts/lab/jetson_lab.sh" "$REPO/scripts/lab/lab_probe.py" "$REPO/scripts/lab/capture_recorder.py" \
+      "$REPO/scripts/lab/latency_window.py" "$REPO/scripts/lab/clockab_analyze.py" \
+      "$REPO/scripts/lab/offline_calibrate.sh" "$dst:gsn_lab/bin/"
+  lab_rs --delete --exclude __pycache__ --exclude 'test_*' --exclude fake --exclude fakes.py --exclude conftest.py \
+      "$REPO/scripts/autolab/" "$dst:gsn_lab/bin/autolab/"
+  lab_rs --delete --exclude __pycache__ --exclude 'test_*' "$REPO/scripts/calib" "$dst:gsn_lab/repo/scripts/"
+  lab_rs --delete --exclude __pycache__ --exclude test "$REPO/ros2_ws/src/go2_rgb_lidar" "$dst:gsn_lab/repo/ros2_ws/src/"
+  step "prepare + build on the robot computer"
+  LX_TIMEOUT=1800 lx "GSN_EXTRA_PACKAGES=go2_autolab bash ~/gsn_lab/bin/jetson_lab.sh prepare"
+}
+
+auto_start() {  # session, runner args...: detached, survives the control link
+  local sess=$1; shift
+  lx "mkdir -p ~/gsn_lab/sessions && setsid nohup bash ~/gsn_lab/bin/jetson_lab.sh autolab $* \
+      >> ~/gsn_lab/sessions/$sess.runner.log 2>&1 < /dev/null & sleep 2; tail -3 ~/gsn_lab/sessions/$sess.runner.log"
+}
+
+auto_pull() {
+  local sess=$1 addr dst="$LOCAL_RUNS/autolab/$1"
+  addr=$(lablink resolve "$ORIN") || { echo "pull: lablink resolve failed; results stay on the robot computer (~/gsn_lab/sessions/$sess)"; return 1; }
+  mkdir -p "$dst"
+  lab_rs --include '*/' --include '*.yaml' --include '*.txt' --include '*.csv' --include '*.log' --include '*.json' \
+      --include '*.jsonl' --include '*.png' --exclude 'frames/*' --exclude 'clouds/*' --exclude '*.npy' --exclude '*.jpg' \
+      "$ORIN_USER@$addr:gsn_lab/sessions/$sess/" "$dst/"
+  ln -sfn "$dst" "$LOCAL_RUNS/autolab/latest"
+  du -sh "$dst"
+}
+
+auto_follow() {  # session: print the ledger as it grows; restart the runner with --resume if it died
+  local sess=$1 dir="gsn_lab/sessions/$1" seen=0 restarts=0 out alive
+  while true; do
+    if ! out=$(lx "tail -n +$(( seen + 1 )) ~/$dir/ledger.jsonl 2>/dev/null"); then
+      echo "(link down: the runner keeps going on the robot computer; retrying in 10 s)"; sleep 10; continue
+    fi
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | python3 "$REPO/scripts/autolab/ledger_view.py"
+      seen=$(( seen + $(printf '%s\n' "$out" | wc -l) ))
+    fi
+    case "$out" in *'"kind": "session_end"'*) return 0 ;; *'"kind": "resume_refused"'*) return 3 ;; esac
+    alive=$(lx "kill -0 \$(cat ~/$dir/runner.pid 2>/dev/null) 2>/dev/null && echo yes || echo no") || { sleep 10; continue; }
+    if [ "$alive" = no ]; then
+      out=$(lx "tail -n +$(( seen + 1 )) ~/$dir/ledger.jsonl 2>/dev/null") || continue
+      [ -n "$out" ] && { printf '%s\n' "$out" | python3 "$REPO/scripts/autolab/ledger_view.py"; seen=$(( seen + $(printf '%s\n' "$out" | wc -l) )); }
+      case "$out" in *'"kind": "session_end"'*) return 0 ;; *'"kind": "resume_refused"'*) return 3 ;; esac
+      restarts=$(( restarts + 1 ))
+      [ "$restarts" -le 3 ] || { echo "runner died $restarts times: stop (session $sess is resumable: run_lab.sh autonomous --resume $sess)"; return 1; }
+      echo "runner not running and session not ended: restarting with --resume ($restarts/3)"
+      auto_start "$sess" --resume "$sess" --commit "$COMMIT"
+    fi
+    sleep 5
+  done
+}
+
+autonomous() {
+  local resume="" stages="" dry="" deploy=1 sess rc=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --resume) resume=$2; shift 2 ;;
+      --stages) stages=$2; shift 2 ;;
+      --dry-run) dry=--dry-run; shift ;;
+      --no-deploy) deploy=0; shift ;;
+      *) echo "autonomous: unknown option $1"; exit 64 ;;
+    esac
+  done
+  COMMIT=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
+  step "LabLink preflight"; lablink_preflight
+  step "clock"; auto_clock
+  [ "$deploy" = 1 ] && [ -z "$resume" ] && auto_deploy
+  if [ -n "$resume" ]; then
+    sess=$resume
+    step "resume session $sess"
+    auto_start "$sess" --resume "$sess" --commit "$COMMIT"
+  else
+    sess=$(date -u +%Y%m%dT%H%M%SZ)
+    step "start session $sess"
+    auto_start "$sess" --session "$sess" ${stages:+--stages "$stages"} $dry --commit "$COMMIT"
+  fi
+  auto_follow "$sess" || rc=$?
+  step "pull results"; auto_pull "$sess" || true
+  return "$rc"
+}
+
 cmd=${1:-}; shift || true
 case "$cmd" in
+  autonomous) autonomous "$@"; exit $? ;;
   offline) offline "$@"; exit 0 ;;
   wheels) wheels; exit 0 ;;
   mlwheels) mlwheels; exit 0 ;;
@@ -240,5 +378,5 @@ case "$cmd" in
     pull
     step "done (robot time ends here; raw capture stays on the robot computer: run_lab.sh pull --full)"
     ;;
-  *) sed -n '2,29p' "$0"; exit 64 ;;
+  *) sed -n '2,34p' "$0"; exit 64 ;;
 esac

@@ -18,6 +18,9 @@
 #   jetson_lab.sh clockab [blocks]   NVDEC/VIC clock A/B in the background, after up
 #                                    (docs/preregistration/nvdec-clock-latency.md)
 #   jetson_lab.sh clockab_stop       end it early (the clocks are given back either way)
+#   jetson_lab.sh autolab <args>     autonomous session runner (scripts/autolab, docs/autonomous_lab.md);
+#                                    it calls autoup (safety layer + MOSAIC relay + camera + depth, never
+#                                    go2_localization) and autoclockab (stage 7) with GSN_RUN = session folder
 #
 # Never commands robot motion: it starts sensor relays, the camera driver,
 # the depth projector, mapping, perception and recorders only. clockab
@@ -111,7 +114,7 @@ prepare() {
     || { echo "FAIL python deps (run_lab.sh deploy installs them from wheels)"; fail=1; }
   ( cd "$WS" && colcon build --packages-select go2_front_camera_cpp go2_rgb_lidar go2_localization \
       go2_semantic_msgs go2_open_vocab_detector go2_scene_graph go2_language_grounding go2_semantic_bringup \
-      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF > "$RUN/logs/colcon.txt" 2>&1 ) \
+      ${GSN_EXTRA_PACKAGES:-} --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF > "$RUN/logs/colcon.txt" 2>&1 ) \
     && echo "ok   colcon build" || { echo "FAIL colcon build (see $RUN/logs/colcon.txt)"; tail -20 "$RUN/logs/colcon.txt"; fail=1; }
   env_setup
   echo "== CYCLONEDDS_URI: $CYCLONEDDS_URI"
@@ -156,6 +159,11 @@ up() {
   [ "$REHEARSAL" = 1 ] && CAM_IFACE=""
   echo "$decoder" > "$RUN/decoder"; echo "$intr" > "$RUN/intrinsics"; echo "$ext" > "$RUN/extrinsics"; echo "$latency" > "$RUN/latency_s"
   start relay ros2 run go2_localization go2_state_relay_node --ros-args -p cloud_in_topic:=/utlidar/cloud_deskewed
+  cam_depth_up "$decoder" "$latency" "$intr" "$ext" "$cfg"
+}
+
+cam_depth_up() {  # decoder, latency, intrinsics, extrinsics, config dir: camera + depth, decoder fallback, status
+  local decoder=$1 latency=$2 intr=$3 ext=$4 cfg=$5
   mapfile -t cam < <(camera_args "$decoder" "$latency")
   start camera ros2 run go2_front_camera_cpp front_camera_node --ros-args "${cam[@]}"
   start depth ros2 run go2_rgb_lidar lidar_depth_node --ros-args --params-file "$cfg/rgb_lidar.yaml" \
@@ -181,6 +189,69 @@ print(int(fps))")
     sleep 5
   fi
   status
+}
+
+mosaic_env() {  # the deployed MOSAIC install (relay, Go2Robot, guardian), read-only; GSN_MOSAIC_SETUP overrides
+  local m=${GSN_MOSAIC_SETUP:-}
+  [ -z "$m" ] && for c in "$HOME/mosaic_ws/install/setup.bash" "$HOME/mosaic-go2/install/setup.bash"; do
+    [ -f "$c" ] && { m=$c; break; }
+  done
+  [ -n "$m" ] && [ -f "$m" ] || { echo "no MOSAIC install found (set GSN_MOSAIC_SETUP)"; return 1; }
+  set +u
+  # shellcheck disable=SC1090
+  source "$m"
+  [ -f "$WS/install/setup.bash" ] && source "$WS/install/setup.bash"
+  set -u
+  echo "$m" > "$RUN/mosaic_setup"
+}
+
+autoup() {  # [decoder] autonomous session (GSN_RUN = session folder). Starts the autolab safety layer
+  # (go2_autolab autolab_safety.launch.py: MOSAIC relay -> /odom, TF odom->base_link, /go2/lidar/points;
+  # guardian, bridge, shield, primitive_server), then camera + depth. Never go2_localization: one relay only.
+  local decoder=${1:-nvv4l2}
+  env_setup
+  mosaic_env || return 1
+  local f
+  for f in "$RUN"/pids/*; do
+    [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && { echo "autoup: $(basename "$f") already running (down first)"; return 1; }
+  done
+  pgrep -f go2_state_relay_node >/dev/null && { echo "autoup: go2_localization relay running: refusing (exactly one relay)"; return 1; }
+  local cfg="$WS/install/go2_rgb_lidar/share/go2_rgb_lidar/config"
+  local intr=${GSN_INTRINSICS:-$cfg/front_camera_intrinsics_measured_20261015.yaml}
+  local ext=${GSN_EXTRINSICS:-$cfg/front_camera_extrinsics_nominal.yaml}
+  local latency=${GSN_LATENCY_S:-0.0}
+  CAM_IFACE=$IFACE
+  [ "$REHEARSAL" = 1 ] && CAM_IFACE=""
+  echo "$decoder" > "$RUN/decoder"; echo "$intr" > "$RUN/intrinsics"; echo "$ext" > "$RUN/extrinsics"; echo "$latency" > "$RUN/latency_s"
+  start safety ros2 launch go2_autolab autolab_safety.launch.py ${GSN_AUTOLAB_LAUNCH_ARGS:-}
+  sleep 5
+  cam_depth_up "$decoder" "$latency" "$intr" "$ext" "$cfg"
+  kill -0 "$(cat "$RUN/pids/safety")" 2>/dev/null || { echo "autoup: safety layer exited (logs/safety.log)"; return 1; }
+}
+
+autoclockab() {  # stage 7: the registered clockab configuration (relay + camera + depth only, robot still).
+  # Stops the autolab safety layer (primitive_server releases the lease; nothing can move the robot), then
+  # runs the MOSAIC relay alone, so exactly one relay and no motion stack run during the A/B.
+  env_setup
+  mosaic_env || return 1
+  if [ -f "$RUN/pids/safety" ]; then
+    kill -INT -- "-$(cat "$RUN/pids/safety")" 2>/dev/null
+    local _i; for _i in $(seq 1 20); do kill -0 "$(cat "$RUN/pids/safety")" 2>/dev/null || break; sleep 0.5; done
+    kill -0 "$(cat "$RUN/pids/safety")" 2>/dev/null && kill -9 -- "-$(cat "$RUN/pids/safety")" 2>/dev/null
+    rm -f "$RUN/pids/safety"
+  fi
+  if ! { [ -f "$RUN/pids/relay" ] && kill -0 "$(cat "$RUN/pids/relay")" 2>/dev/null; }; then
+    start relay ros2 run mosaic_go2_state mosaic_go2_state_relay
+    sleep 4
+  fi
+  status
+  kill -0 "$(cat "$RUN/pids/relay")" 2>/dev/null
+}
+
+autolab() {  # runner args...: the session runner in the foreground (run_lab.sh starts it detached)
+  env_setup
+  mosaic_env >/dev/null || true
+  exec python3 "$LAB/bin/autolab/autolab_runner.py" --root "$LAB/sessions" "$@"
 }
 
 down() {
@@ -473,6 +544,9 @@ case "$cmd" in
   clockab) clockab "$@" ;;
   clockab_run) clockab_run "$@" ;;
   clockab_stop) clockab_stop ;;
+  autoup) autoup "$@" ;;
+  autoclockab) autoclockab ;;
+  autolab) autolab "$@" ;;
   probe) env_setup; python3 "$LAB/bin/lab_probe.py" --seconds "${1:-15}" ;;
   calibrate) env_setup; bash "$LAB/bin/offline_calibrate.sh" "$RUN" "$LAB/repo/scripts/calib" ;;
   capture)

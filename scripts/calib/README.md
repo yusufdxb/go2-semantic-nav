@@ -93,3 +93,28 @@ see `docs/preregistration/pole-extrinsics.md`). Pole captures do not have that
 problem. `--evaluate` exits 0 only when every pole is within 2 px of its mask
 and 4 cm at the floor contact.
 
+
+## Targetless calibration for the autonomous session (`targetless/`)
+
+Pre-registered in `docs/preregistration/targetless-calibration.md`; session layout in
+`docs/autonomous_lab.md`. Registered thresholds are constants in `targetless/common.py`, pinned by
+`targetless/test_targetless_constants.py`.
+
+| tool | reads | writes | exit |
+|---|---|---|---|
+| `rotation_from_motion.py --session S --intrinsics Y` (R1) | `capture/move_*` | `results/r1/report.json` | 0 OK, 4 insufficient (weak axis or inconsistent pairs) |
+| `calibrate.py --session S --intrinsics Y [--out D] [--final]` (E1, observability, H3, then H1/H2) | `split.json`, `capture/<viewpoint>`, `capture/move_*`, optional `results/latency/report.json` | `results/calibrate/report.json`; `front_camera_extrinsics.yaml` (nominal: false) only on PASS | 0 PASS, 2 FAIL, 4 INSUFFICIENT (`weak_axes` says where to add viewpoints); `--final` turns 4 into 2 |
+| `evaluate_heldout.py --session S --intrinsics Y --extrinsics E` (H1, H2) | `heldout` viewpoints only | `results/evaluate/report.json` | 0 PASS, 2 FAIL, 4 fewer than 3 valid held-out viewpoints |
+| `latency_split.py --session S [--intrinsics Y] [--prefix yaw_t]` (L1, L2) | `capture/yaw_t1..8` (odd fit, even heldout) | `results/latency/report.json` | 0 PASS, 2 FAIL |
+
+Runner contract: one static segment per viewpoint named exactly as in `split.json`; moving segments
+named `move_<anything>`; one segment per latency turn, `yaw_t<i>` (repeat sequences `yaw_r<r>_t<i>`
+with `--prefix`), each trimmed to about 0.5 s around the turn (the yaw-rate RMS gate is over every
+odometry sample). `make_dev_session.py` builds development sessions from older captures; they are not
+evidence.
+
+Interpretations fixed in code (the pre-registration leaves them open): perturbations and observability
+axes are base-frame (roll about base x, pitch about base y, yaw about base z; x/y/z along base axes);
+H1 sums per-viewpoint scores in each paired resample; H2's median is over all held-out discontinuity
+points pooled; H3's bootstrap subsets are drawn with replacement (seeded `20261207 + 2`), and H3
+failures follow the insufficient-data path.
