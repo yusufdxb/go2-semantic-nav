@@ -41,7 +41,7 @@ def setup(tmp):
 echo "lablink $*" >> {tmp}/lablink_calls.log
 case "$1" in
   doctor) echo '{{"fake": true}}'; exit ${{FAKE_DOCTOR_RC:-0}} ;;
-  status) exit 0 ;;
+  status) echo '{{"devices": [{{"id": "lab/Jetson", "identity": "'"${{FAKE_IDENTITY:-verified}}"'"}}]}}' ;;
   resolve) echo 127.0.0.1 ;;
   exec) shift; while [ "${{1#--}}" != "$1" ]; do shift 2; done; shift; HOME={orin} bash -c "$*" ;;
   *) exit 4 ;;
@@ -66,7 +66,10 @@ shift
 export FAKE_WORLD={world} FAKE_TOOL_SCRIPT={script}
 exec {sys.executable} {HERE}/autolab_runner.py --root $HOME/gsn_lab/sessions --config {cfg} --transport fake --fake-world {world} "$@"
 """)
-    env = dict(os.environ, PATH=f"{fb}:{os.environ['PATH']}", LOCAL_RUNS=str(tmp / "local"))
+    kh = tmp / "kh"
+    kh.mkdir()
+    (kh / "lab.Jetson.known_hosts").write_text("lablink.lab.Jetson ssh-ed25519 AAAAfake\n")
+    env = dict(os.environ, PATH=f"{fb}:{os.environ['PATH']}", LOCAL_RUNS=str(tmp / "local"), LABLINK_KH_DIR=str(kh))
     return orin, env
 
 
@@ -76,7 +79,17 @@ def test_hostkey_mismatch_stops_before_anything(tmp_path):
     p = subprocess.run(["bash", RUN_LAB, "autonomous", "--no-deploy"], env=env, capture_output=True, text=True, timeout=60)
     assert p.returncode == 6 and "HOST-KEY MISMATCH" in p.stdout
     calls = (tmp_path / "lablink_calls.log").read_text().splitlines()
-    assert calls == ["lablink doctor --json --expect orin"]
+    assert calls == ["lablink doctor --json Jetson"]
+    assert not (orin / "gsn_lab" / "sessions").exists()
+
+
+def test_unverified_identity_stops_before_anything(tmp_path):
+    orin, env = setup(tmp_path)
+    env["FAKE_IDENTITY"] = "unverified"
+    p = subprocess.run(["bash", RUN_LAB, "autonomous", "--no-deploy"], env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 6 and "not verified" in p.stdout
+    calls = (tmp_path / "lablink_calls.log").read_text().splitlines()
+    assert calls == ["lablink doctor --json Jetson", "lablink status Jetson --json"]
     assert not (orin / "gsn_lab" / "sessions").exists()
 
 
@@ -105,7 +118,7 @@ def test_autonomous_follow_resume_after_kill_and_pull(tmp_path):
     assert "restarting with --resume" in p.stdout
     assert "SESSION END" in p.stdout
     calls = (tmp_path / "lablink_calls.log").read_text()
-    assert "lablink doctor --json --expect orin" in calls and "lablink resolve orin" in calls
+    assert "lablink doctor --json Jetson" in calls and "lablink resolve Jetson" in calls
     pulled = list((tmp_path / "local" / "autolab").glob("2*/results/summary.json"))
     assert pulled, os.listdir(tmp_path / "local")
     summ = json.load(open(pulled[0]))

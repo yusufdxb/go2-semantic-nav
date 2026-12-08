@@ -197,19 +197,29 @@ clock() {  # the robot computer has no battery-backed RTC and no internet: it bo
 # ---------------------------------------------------------------- autonomous (LabLink only)
 # Never raw ssh/sshpass or guessed addresses: `lablink exec orin` for commands, `lablink resolve orin`
 # only to give rsync an address. LabLink exit 6 (host-key mismatch) is a security stop.
-ORIN=${ORIN_DEVICE:-orin}
+ORIN=${ORIN_DEVICE:-Jetson}  # the GO2's Orin is registered in LabLink as lab/Jetson
 ORIN_USER=${ORIN_USER:-unitree}
+# Forwarded to every jetson_lab.sh call on the Orin (lablink exec does not carry the local environment).
+RENV=${GSN_MOSAIC_SETUP:+GSN_MOSAIC_SETUP=$GSN_MOSAIC_SETUP }
 # Fallback transport, only when LabLink itself cannot reach the robot computer (red after `lablink discover`)
 # but a jump route exists: GSN_SSH_CONFIG names an ssh config whose host GSN_SSH_HOST pins the robot computer's
 # host key (StrictHostKeyChecking yes, the key LabLink pinned). The reason is printed and kept in the log.
 GSN_SSH_CONFIG=${GSN_SSH_CONFIG:-}
 GSN_SSH_HOST=${GSN_SSH_HOST:-}
+# LabLink path: rsync over LabLink's pinned identity (HostKeyAlias + LabLink's known_hosts for the device,
+# strict checking). ORIN_KEY (site.name) is set by lablink_preflight from `lablink status`.
+LABLINK_KH_DIR=${LABLINK_KH_DIR:-$HOME/.local/state/lablink/remote}
+ORIN_KEY=""
 if [ -n "$GSN_SSH_CONFIG" ]; then
   lx() { timeout "${LX_TIMEOUT:-60}" ssh -F "$GSN_SSH_CONFIG" "$GSN_SSH_HOST" "$*"; }
   lab_rs() { rsync -az -e "ssh -F $GSN_SSH_CONFIG" "$@"; }
 else
   lx() { lablink exec --timeout "${LX_TIMEOUT:-60}" "$ORIN" "$*"; }
-  lab_rs() { rsync -az -e "ssh -o BatchMode=yes" "$@"; }
+  lab_rs() {
+    local kh="$LABLINK_KH_DIR/$ORIN_KEY.known_hosts"
+    [ -n "$ORIN_KEY" ] && [ -s "$kh" ] || { echo "no LabLink pinned known_hosts for '$ORIN_KEY' ($kh): stop"; exit 6; }
+    rsync -az -e "ssh -o BatchMode=yes -o HostKeyAlias=lablink.$ORIN_KEY -o UserKnownHostsFile=$kh -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes" "$@"
+  }
 fi
 orin_dst() {  # rsync destination prefix for the robot computer
   if [ -n "$GSN_SSH_CONFIG" ]; then echo "$GSN_SSH_HOST"; return; fi
@@ -221,17 +231,19 @@ orin_dst() {  # rsync destination prefix for the robot computer
 
 lablink_preflight() {
   command -v lablink >/dev/null || { echo "lablink not installed: stop (no raw ssh fallback in autonomous mode)"; exit 3; }
-  local rc=0 out
-  out=$(lablink doctor --json --expect "$ORIN" 2>&1) || rc=$?
+  local rc=0 out st
+  out=$(lablink doctor --json "$ORIN" 2>&1) || rc=$?
   case $rc in
-    0) echo "LabLink doctor: green" ;;
+    0) echo "LabLink doctor: $ORIN green" ;;
     6) echo "LabLink: HOST-KEY MISMATCH for $ORIN. Security stop: not bypassing (no trust --replace, no raw ssh)."; exit 6 ;;
     3) echo "LabLink daemon down (exit 3): stop"; exit 3 ;;
-    10) local s=0; lablink status "$ORIN" --json >/dev/null 2>&1 || s=$?
-        [ "$s" = 0 ] || { echo "LabLink doctor yellow and $ORIN is not green (status exit $s): stop"; echo "$out" | tail -20; exit 10; }
-        echo "LabLink doctor yellow (not $ORIN; $ORIN is green): continuing" ;;
-    *) echo "LabLink doctor exit $rc ($ORIN red/gray/unknown): stop"; echo "$out" | tail -20; exit "$rc" ;;
+    *) echo "LabLink doctor exit $rc ($ORIN not green): stop"; echo "$out" | tail -20; exit "$rc" ;;
   esac
+  st=$(lablink status "$ORIN" --json 2>&1) || { echo "lablink status $ORIN failed: stop"; echo "$st" | tail -5; exit 5; }
+  read -r ORIN_KEY ident <<<"$(printf '%s' "$st" | python3 -c 'import json,sys
+d=json.load(sys.stdin)["devices"][0]; print(d["id"].replace("/", "."), d.get("identity"))')"
+  [ "$ident" = verified ] || { echo "LabLink identity for $ORIN is '$ident', not verified: security stop"; exit 6; }
+  echo "LabLink identity: $ORIN_KEY verified"
 }
 
 auto_clock() {  # the robot computer has no RTC and no internet
@@ -266,12 +278,12 @@ auto_deploy() {
   lab_rs --delete --exclude __pycache__ --exclude 'test_*' "$REPO/scripts/calib" "$dst:gsn_lab/repo/scripts/"
   lab_rs --delete --exclude __pycache__ --exclude test "$REPO/ros2_ws/src/go2_rgb_lidar" "$dst:gsn_lab/repo/ros2_ws/src/"
   step "prepare + build on the robot computer"
-  LX_TIMEOUT=1800 lx "GSN_EXTRA_PACKAGES=go2_autolab bash ~/gsn_lab/bin/jetson_lab.sh prepare"
+  LX_TIMEOUT=1800 lx "${RENV}GSN_EXTRA_PACKAGES=go2_autolab bash ~/gsn_lab/bin/jetson_lab.sh prepare"
 }
 
 auto_start() {  # session, runner args...: detached, survives the control link
   local sess=$1; shift
-  lx "mkdir -p ~/gsn_lab/sessions && setsid nohup bash ~/gsn_lab/bin/jetson_lab.sh autolab $* \
+  lx "mkdir -p ~/gsn_lab/sessions && setsid nohup env ${RENV}bash ~/gsn_lab/bin/jetson_lab.sh autolab $* \
       >> ~/gsn_lab/sessions/$sess.runner.log 2>&1 < /dev/null & sleep 2; tail -3 ~/gsn_lab/sessions/$sess.runner.log"
 }
 
@@ -342,7 +354,7 @@ autonomous() {
     if lx "pgrep -f '[a]utolab_runner.py' >/dev/null"; then
       echo "an autolab runner is still running on the robot computer: resume it (--resume) or let it end"; return 3
     fi
-    step "stop any leftover autolab stack"; lx "bash ~/gsn_lab/bin/jetson_lab.sh down" || true
+    step "stop any leftover autolab stack"; lx "${RENV}bash ~/gsn_lab/bin/jetson_lab.sh down" || true
     step "start session $sess"
     # --motion live: the bridge runs with dry_run:=false (the runner verifies what the bridge reports).
     # --dry-run is separate: preflight only, nothing started, no request sent.
