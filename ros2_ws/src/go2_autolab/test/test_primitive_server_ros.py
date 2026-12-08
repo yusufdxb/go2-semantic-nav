@@ -114,7 +114,12 @@ def test_1e_odom_discontinuity_refuses_until_new_origin(rig):
     assert r['reason'] == 'rejected: geofence: odom discontinuity', r
     with bridge.lock:
         x, y = bridge.x, bridge.y
-    client.origin(x, y)                     # the runner re-establishes the origin
+    client.origin(x, y)                     # same session republished (runner resume): still refused
+    time.sleep(1.0)
+    assert client.status['geofence']['discontinuity'] is not None
+    client.send('w1e1', 'walk', {'m': 0.3})
+    assert client.wait_result('w1e1')['reason'] == 'rejected: geofence: odom discontinuity'
+    client.origin(x, y, session='S1e')      # only a new session starts from a clean geofence
     assert wait_for(lambda: client.status['geofence']['discontinuity'] is None, 3.0)
     client.send('w1e2', 'walk', {'m': 0.3})
     r = client.wait_result('w1e2')
@@ -141,6 +146,7 @@ def test_3_busy_then_heartbeat_loss_cancels_and_releases(rig):
     client.send('t3b', 'turn', {'rad': 0.3})
     assert client.wait_result('t3b')['reason'] == 'rejected: busy: t3'
     phases = []
+    own = client.session
     client.session = 'OTHER'
     t_stop = time.monotonic()
     while not any(x.get('id') == 't3' for x in client.results) and \
@@ -149,7 +155,7 @@ def test_3_busy_then_heartbeat_loss_cancels_and_releases(rig):
         time.sleep(0.05)
     r = client.wait_result('t3', 1.0)
     print('RESULT', json.dumps(r))
-    client.session = 'S1'
+    client.session = own
     assert client.status['heartbeats_ignored'] > 0
     assert 'running' in phases
     bridge.slow = False
@@ -167,7 +173,7 @@ def test_4_estop_ends_primitive_and_blocks(rig):
     time.sleep(1.0)
     bridge.slow = True
     client.send('t4', 'turn', {'rad': 1.5})
-    assert wait_for(lambda: (client.status or {}).get('busy'), 5.0)
+    assert wait_for(lambda: (client.status or {}).get('busy'), 5.0), [r for r in client.results if r.get('id') == 't4']
     time.sleep(0.5)
     op = client.create_publisher(Bool, '/mosaic/go2/estop', 10)   # the operator's e-stop
     op.publish(Bool(data=True))

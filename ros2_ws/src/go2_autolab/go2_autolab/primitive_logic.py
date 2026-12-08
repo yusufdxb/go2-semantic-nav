@@ -203,8 +203,11 @@ class Geofence:
 
     def set_origin(self, x: float, y: float, session: str) -> None:
         with self._lock:
+            # A republished origin of the SAME session (runner resume) never clears a detected
+            # odometry discontinuity: the old origin is no longer valid in the new odom frame.
+            if session != self.session:
+                self.discontinuity = None
             self.origin, self.session = (float(x), float(y)), session
-            self.discontinuity = None
 
     def mark_discontinuity(self, why: str) -> None:
         with self._lock:

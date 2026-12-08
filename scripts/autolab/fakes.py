@@ -131,7 +131,8 @@ class FakeTransport(Transport):
         if not w["status_present"]:
             return None
         return {"v": 1, "busy": time.time() < w["busy_until"], "active_id": w.get("active_id"),
-                "estopped": w["estop"], "rearm_required": w["rearm_required"], "estop_latched": w["estop_latched"]}
+                "estopped": w["estop"], "rearm_required": w["rearm_required"], "estop_latched": w["estop_latched"],
+                "geofence": {"discontinuity": w.get("server_discontinuity")}}
 
     def publish_origin(self, msg):
         with world(self.path) as w:

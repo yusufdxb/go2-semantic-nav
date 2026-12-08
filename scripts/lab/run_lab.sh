@@ -317,6 +317,12 @@ autonomous() {
     auto_start "$sess" --resume "$sess" --commit "$COMMIT"
   else
     sess=$(date -u +%Y%m%dT%H%M%SZ)
+    # A new session never shares the robot computer with an earlier one: refuse while a runner lives,
+    # otherwise stop a leftover stack (down signals only process groups it verifies as ours).
+    if lx "pgrep -f '[a]utolab_runner.py' >/dev/null"; then
+      echo "an autolab runner is still running on the robot computer: resume it (--resume) or let it end"; return 3
+    fi
+    step "stop any leftover autolab stack"; lx "bash ~/gsn_lab/bin/jetson_lab.sh down" || true
     step "start session $sess"
     # --motion live: the bridge runs with dry_run:=false (the runner verifies what the bridge reports).
     # --dry-run is separate: preflight only, nothing started, no request sent.

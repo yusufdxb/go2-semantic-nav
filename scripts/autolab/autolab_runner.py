@@ -302,6 +302,14 @@ class Runner:
 
     def check_odom_jump(self, where: str, p=None) -> bool:
         """Robot still since the last pose: a change > 0.3 m / 0.3 rad is an odometry jump or reset."""
+        st = self.tx.primitive_status() or {}
+        disc = (st.get("geofence") or {}).get("discontinuity")
+        if disc and not self.s.get("translation_locked"):   # seen by the server during a primitive
+            self.s["translation_locked"] = f"server odometry discontinuity at {where}: {disc}"
+            self.save()
+            self.ledger.append("odom_jump", where=where, source="primitive_server", detail=disc,
+                               origin_kept=self.s.get("origin"),
+                               why="origin NOT moved; translations refused for the rest of the session")
         last = self.s.get("last_pose_odom")
         p = p if p is not None else self.tx.pose()
         if last is None or p is None:

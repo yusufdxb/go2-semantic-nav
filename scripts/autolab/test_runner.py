@@ -422,6 +422,20 @@ def test_geofence_origin_published_and_kept_after_odom_jump(env):
     assert not [e for e in led[i_jump:] if e["kind"] == "motion_request" and e["req"]["kind"] in ("walk", "backup")]
 
 
+def test_server_discontinuity_locks_translations_and_survives_resume(env):
+    fakes.make_world(env.world)
+    with fakes.world(env.world) as w:
+        w["server_discontinuity"] = "odom jumped 0.80 m during walk"
+    r = env.runner()
+    r.run()
+    assert r.s["translation_locked"] and "server odometry discontinuity" in r.s["translation_locked"]
+    st = statuses(r)
+    assert st[4] == "failed" and "translation refused" in r.stage(4)["reason"]
+    reqs = fakes.read(env.world)["requests"]
+    assert not [q for q in reqs if q["kind"] in ("walk", "backup")]
+    assert any(e["kind"] == "odom_jump" and e.get("source") == "primitive_server" for e in ledger(r))
+
+
 def test_no_result_waits_for_server_idle_before_anything(env):
     fakes.make_world(env.world, drop_result_on=["s2-H2"], drop_busy_s=1.0)
     r = env.runner(stages=[0, 1, 2], result_cancel_s=0.1, result_release_s=0.1, result_margin_s=0.1)

@@ -399,8 +399,11 @@ def test_discontinuity_refuses_until_new_origin():
     q, rej = r.try_begin(req('turn', {'rad': 0.5}, rid='t'))
     assert rej is None
     r.active = None
-    r.geofence.set_origin(0.0, 0.0, 'S')
-    q, rej = r.try_begin(req('walk', {'m': 0.5}, rid='w2'))
+    r.geofence.set_origin(0.0, 0.0, r.geofence.session)   # runner resume republishes the same session
+    _, rej = r.try_begin(req('walk', {'m': 0.5}, rid='w2'))
+    assert rej['reason'] == 'rejected: geofence: odom discontinuity'
+    r.geofence.set_origin(0.0, 0.0, 'S2')                   # only a new session starts clean
+    q, rej = r.try_begin(req('walk', {'m': 0.5}, rid='w3'))
     assert rej is None
 
 
