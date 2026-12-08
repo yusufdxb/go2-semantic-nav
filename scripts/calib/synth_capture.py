@@ -137,3 +137,101 @@ def scene_capture(root, true_xyz, true_rpy, meta_xyz, meta_rpy, cam_dict, robot=
     if taped is not None:
         meta["taped_objects"] = taped
     return write_segment(root, "scene", meta, frames, clouds, odom)
+
+
+# ------------------------------------------------------------------ multi-view sessions (targetless tools)
+# Boxes in the WORLD (odom) frame: (lo, hi, shade). A room with objects at several depths.
+ROOM_BOXES = [
+    ((5.0, -6.0, -0.4), (5.2, 6.0, 2.5), 200),  # far wall (+x)
+    ((-6.0, 5.0, -0.4), (6.0, 5.2, 2.5), 185),  # left wall (+y)
+    ((-6.0, -5.2, -0.4), (6.0, -5.0, 2.5), 175),  # right wall (-y)
+    ((-5.2, -6.0, -0.4), (-5.0, 6.0, 2.5), 165),  # back wall (-x)
+    ((1.8, -0.7, -0.35), (2.3, -0.1, 0.35), 60),
+    ((2.6, 0.4, -0.3), (3.0, 0.9, 0.6), 110),
+    ((1.4, 0.9, -0.4), (1.5, 1.0, 1.2), 30),
+    ((3.2, -1.6, 0.25), (3.5, -1.1, 0.7), 140),
+    ((0.5, 2.0, -0.4), (1.0, 2.6, 0.5), 80),
+    ((-1.6, 1.8, -0.4), (-1.5, 1.9, 1.3), 40),
+    ((0.6, -2.6, -0.4), (1.2, -2.0, 0.2), 95),
+    ((-2.4, -1.5, -0.1), (-1.9, -0.9, 0.9), 115),
+    ((3.6, 2.2, -0.4), (3.7, 2.3, 1.4), 50),
+]
+
+# ROOM_BOXES plus horizontal structure (table tops, shelves, a rail) so pitch and height have edges too.
+RICH_BOXES = ROOM_BOXES + [
+    ((1.2, -1.4, 0.05), (1.9, -0.9, 0.12), 70),  # low table top
+    ((2.0, 1.4, 0.45), (2.8, 1.9, 0.52), 90),  # shelf
+    ((-1.2, -2.2, 0.25), (-0.4, -1.6, 0.32), 100),
+    ((-2.6, 0.6, 0.55), (-2.0, 1.4, 0.62), 60),
+    ((1.0, 2.6, 0.15), (2.0, 2.7, 0.25), 45),  # rail
+    ((-0.8, 2.4, -0.1), (-0.2, 2.9, 0.15), 110),
+    ((2.4, -2.6, 0.35), (3.1, -2.0, 0.45), 85),
+    ((-2.8, -2.4, 0.0), (-2.2, -1.9, 0.6), 90),
+]
+
+
+def render_world(cam: cio.CameraModel, odom_from_cam: np.ndarray, boxes=ROOM_BOXES, background=235,
+                 texture=0.0) -> np.ndarray:
+    """Ray-cast image of world boxes; ``texture`` > 0 adds a 6 cm random-value cells of that amplitude (corners for R1)."""
+    us, vs = np.meshgrid(np.arange(cam.width), np.arange(cam.height))
+    pix = np.column_stack([us.ravel(), vs.ravel()]).astype(np.float64).reshape(-1, 1, 2)
+    norm = cv2.undistortPoints(pix, cam.k, cam.d).reshape(-1, 2)
+    dirs = np.column_stack([norm, np.ones(norm.shape[0])]) @ odom_from_cam[:3, :3].T
+    t, idx = raycast(odom_from_cam[:3, 3], dirs, boxes)
+    shade = np.array([b[2] for b in boxes] + [background], np.float64)[idx]
+    if texture > 0:
+        hit = idx >= 0
+        p = odom_from_cam[:3, 3] + dirs[hit] * t[hit, None]
+        cell = np.floor(p / 0.06).astype(np.int64)
+        h = (cell[:, 0] * 73856093) ^ (cell[:, 1] * 19349663) ^ (cell[:, 2] * 83492791)
+        shade[hit] += texture * ((h % 17) / 8.0 - 1.0)
+    img = np.clip(shade, 0, 255).astype(np.uint8).reshape(cam.height, cam.width)
+    img = cv2.GaussianBlur(img, (3, 3), 0)
+    return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+
+
+def lidar_scan_world(odom_from_base: np.ndarray, boxes=ROOM_BOXES, origin=(0.29, 0.0, -0.05),
+                     elev=(-15.0, 25.0, 0.6), azim=(-70.0, 70.0, 0.25), noise_m=0.003, seed=0) -> np.ndarray:
+    """LiDAR returns (odom frame) from a robot at ``odom_from_base``. The beam grid is shifted by a random
+    sub-step offset per call (seeded), like a non-repetitive scan pattern accumulating over time."""
+    rng = np.random.default_rng(seed + 1000)
+    el = np.radians(np.arange(*elev) + rng.uniform(0, elev[2]))
+    az = np.radians(np.arange(*azim) + rng.uniform(0, azim[2]))
+    e, a = np.meshgrid(el, az, indexing="ij")
+    dirs_b = np.column_stack([(np.cos(e) * np.cos(a)).ravel(), (np.cos(e) * np.sin(a)).ravel(), np.sin(e).ravel()])
+    o = cio.transform_points(odom_from_base, np.asarray(origin, np.float64)[None])[0]
+    dirs = dirs_b @ odom_from_base[:3, :3].T
+    t, idx = raycast(o, dirs, boxes)
+    hit = idx >= 0
+    t = t[hit] + np.random.default_rng(seed).normal(0.0, noise_m, hit.sum())
+    return o + dirs[hit] * t[:, None]
+
+
+def static_viewpoint(root, name, cam_dict, true_xyz, true_rpy, robot, boxes=ROOM_BOXES, meta_ext=None,
+                     t0=1_000_000_000_000, n_frames=3, n_clouds=8, seed=0) -> Path:
+    """One static viewpoint segment: robot at ``robot`` = (x, y, yaw) in odom, image from the TRUE extrinsic."""
+    cam = cio.camera_model_from_dict(cam_dict)
+    odom_from_base = pose(*robot)
+    img = render_world(cam, odom_from_base @ cio.base_from_camera(true_xyz, true_rpy), boxes)
+    frames = [(t0 + 200_000_000 + i * 100_000_000, img) for i in range(n_frames)]
+    clouds = [(t0 + i * 50_000_000, lidar_scan_world(odom_from_base, boxes, seed=seed + i), "odom")
+              for i in range(n_clouds)]
+    odom = [(t0 + i * 20_000_000, odom_from_base, 0.0) for i in range(40)]
+    meta = {"camera_frame": "front_camera_optical_frame", "latency_s": 0.0, "intrinsics": cam_dict,
+            "extrinsics": meta_ext or extrinsics_dict([0.32, 0.0, 0.03], OPTICAL_RPY, nominal=True)}
+    return write_segment(root, name, meta, frames, clouds, odom)
+
+
+def moving_segment(root, name, cam_dict, true_xyz, true_rpy, poses, boxes=ROOM_BOXES, texture=60.0,
+                   t0=2_000_000_000_000, dt_ns=100_000_000) -> Path:
+    """A moving segment: one textured frame per robot pose (x, y, yaw); odom at every frame stamp."""
+    cam = cio.camera_model_from_dict(cam_dict)
+    bfc = cio.base_from_camera(true_xyz, true_rpy)
+    frames, odom = [], []
+    for i, (x, y, yaw) in enumerate(poses):
+        t = pose(x, y, yaw)
+        frames.append((t0 + i * dt_ns, render_world(cam, t @ bfc, boxes, texture=texture)))
+        odom.append((t0 + i * dt_ns, t, 0.0))
+    meta = {"camera_frame": "front_camera_optical_frame", "latency_s": 0.0, "intrinsics": cam_dict,
+            "extrinsics": extrinsics_dict([0.32, 0.0, 0.03], OPTICAL_RPY, nominal=True)}
+    return write_segment(root, name, meta, frames, (), odom)
