@@ -50,6 +50,24 @@ def test_ros_transport_roundtrip(monkeypatch):
         assert tx.publisher_count("/odom") == 1
         assert tx.topic_rates(["/odom"], 1.0)["/odom"] > 20
         assert tx.lowstate()["soc"] is None    # no /lowstate here: battery Unknown, not a crash
+        assert tx.primitive_status()["busy"] is False
+        assert tx.bridge()["rearm_required"] is False and tx.bridge()["dry_run"] is True
+        # geofence origin: reliable + transient_local, so a subscriber that joins later still gets it
+        import json
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+        tx.publish_origin({"v": 1, "session": "T", "x": 1.0, "y": 2.0, "yaw": 0.5})
+        time.sleep(0.3)
+        got = []
+        late = rclpy.create_node("late_origin_listener")
+        late.create_subscription(String, "/gsn/autolab/geofence_origin", lambda m: got.append(json.loads(m.data)),
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                            durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        t_end = time.monotonic() + 5
+        while not got and time.monotonic() < t_end:
+            rclpy.spin_once(late, timeout_sec=0.1)
+        late.destroy_node()
+        assert got and got[0]["session"] == "T" and got[0]["x"] == 1.0
     finally:
         if tx:
             tx.close()

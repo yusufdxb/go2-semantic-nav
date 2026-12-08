@@ -26,6 +26,8 @@ REQUEST_TOPIC = "/gsn/autolab/primitive_request"
 RESULT_TOPIC = "/gsn/autolab/primitive_result"
 HEARTBEAT_TOPIC = "/gsn/autolab/heartbeat"
 HEARTBEAT_HZ = 2.0
+STATUS_TOPIC = "/gsn/autolab/primitive_status"        # busy, active_id, bridge estop/rearm/latch (server)
+ORIGIN_TOPIC = "/gsn/autolab/geofence_origin"         # {"v":1,"session","x","y","yaw"}, reliable + transient_local
 GUARDIAN_TOPIC = "/mosaic/guardian/status"
 BRIDGE_TOPIC = "/mosaic/go2/bridge_status"
 
@@ -57,6 +59,12 @@ class Transport:
     def send(self, req: dict) -> None:
         raise NotImplementedError
 
+    def primitive_status(self) -> dict | None:   # latest /gsn/autolab/primitive_status, None if absent/stale
+        raise NotImplementedError
+
+    def publish_origin(self, msg: dict) -> None:
+        raise NotImplementedError
+
     def result(self, req_id: str) -> dict | None:
         raise NotImplementedError
 
@@ -85,6 +93,21 @@ class SystemProbe:
             except OSError:
                 continue
         return [c for c in out if c]
+
+    def procs(self) -> list[tuple[int, int, str]]:
+        """(pid, process group id, cmdline) for every readable process except this one."""
+        out = []
+        for d in os.listdir("/proc"):
+            if not d.isdigit() or int(d) == os.getpid():
+                continue
+            try:
+                with open(f"/proc/{d}/cmdline", "rb") as f:
+                    cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+                if cmd:
+                    out.append((int(d), os.getpgid(int(d)), cmd))
+            except (OSError, ProcessLookupError):
+                continue
+        return out
 
     def pids_matching(self, needle: str) -> list[int]:
         out = []
@@ -165,6 +188,11 @@ class RosTransport(Transport):
         n.create_subscription(String, RESULT_TOPIC, self._on_result, 10)
         n.create_subscription(String, GUARDIAN_TOPIC, lambda m: self._keep_json(GUARDIAN_TOPIC, m), 10)
         n.create_subscription(String, BRIDGE_TOPIC, lambda m: self._keep_json(BRIDGE_TOPIC, m), 10)
+        n.create_subscription(String, STATUS_TOPIC, lambda m: self._keep_json(STATUS_TOPIC, m), 10)
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+        self.origin_pub = n.create_publisher(String, ORIGIN_TOPIC, QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST, depth=1))
         n.create_subscription(Odometry, odom_topic, self._on_odom, qos_profile_sensor_data)
         try:   # unitree_go is in the robot's unitree_ros2 overlay; absent on a desktop
             from unitree_go.msg import LowState
@@ -258,6 +286,12 @@ class RosTransport(Transport):
 
     def send(self, req):
         self.req_pub.publish(self._String(data=json.dumps(req)))
+
+    def primitive_status(self):
+        return self._fresh(STATUS_TOPIC, 2.0)
+
+    def publish_origin(self, msg):
+        self.origin_pub.publish(self._String(data=json.dumps(msg)))
 
     def result(self, req_id):
         with self.lock:

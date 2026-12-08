@@ -22,6 +22,16 @@ DEFAULT_WORLD = {
     "server_origin": None,
     "estop": False,
     "bridge_present": True,
+    "bridge_dry_run": None,            # set by FakeBringup.start from the motion mode; force with force_bridge_dry_run
+    "force_bridge_dry_run": None,
+    "rearm_required": False, "estop_latched": False,
+    "status_present": True,
+    "busy_until": 0.0,                 # wall time until which primitive_status reports busy
+    "drop_result_on": [],              # request-id substrings: result never arrives, server busy for drop_busy_s
+    "drop_busy_s": 0.5,
+    "jump_after": {},                  # request-id substring -> [dx, dy, dyaw] odometry jump after that request
+    "geofence_origin": None,           # last /gsn/autolab/geofence_origin message
+    "origin_publishes": 0,
     "guardian": {"state": "UNBOUND", "bound_token": None},
     "soc": 80.0, "motor_max_c": 41.0, "lowstate_available": True,
     "procs": [],
@@ -81,7 +91,13 @@ class FakeTransport(Transport):
         self.busy_until = 0.0
 
     def pose(self):
-        return tuple(read(self.path)["pose"])
+        with world(self.path) as w:
+            if w.get("jump_at") and time.time() >= w["jump_at"]:
+                x, y, yaw = w["pose"]
+                d = w.pop("jump_d")
+                w["jump_at"] = None
+                w["pose"] = [x + d[0], y + d[1], wrap(yaw + d[2])]
+            return tuple(w["pose"])
 
     def topic_rates(self, topics, seconds):
         w = read(self.path)
@@ -105,7 +121,22 @@ class FakeTransport(Transport):
 
     def bridge(self):
         w = read(self.path)
-        return {"estopped": w["estop"], "inhibited": False} if w["bridge_present"] else None
+        if not w["bridge_present"]:
+            return None
+        return {"estopped": w["estop"], "inhibited": False, "rearm_required": w["rearm_required"],
+                "estop_latched": w["estop_latched"], "dry_run": w["bridge_dry_run"]}
+
+    def primitive_status(self):
+        w = read(self.path)
+        if not w["status_present"]:
+            return None
+        return {"v": 1, "busy": time.time() < w["busy_until"], "active_id": w.get("active_id"),
+                "estopped": w["estop"], "rearm_required": w["rearm_required"], "estop_latched": w["estop_latched"]}
+
+    def publish_origin(self, msg):
+        with world(self.path) as w:
+            w["geofence_origin"] = msg
+            w["origin_publishes"] += 1
 
     def lowstate(self):
         w = read(self.path)
@@ -160,7 +191,19 @@ class FakeTransport(Transport):
                 res.update(ok=False, reason=f"unknown kind {k}")
             w["pose"] = [x, y, yaw]
             res["odom_end"] = [x, y, yaw]
-            w["requests"].append({"id": req["id"], "kind": k, "args": a, "ok": res["ok"], "reason": res["reason"]})
+            w["requests"].append({"id": req["id"], "kind": k, "args": a, "ok": res["ok"], "reason": res["reason"],
+                                  "sent_while_busy": time.time() < w["busy_until"]})
+            for sub, d in list(w["jump_after"].items()):
+                if sub in req["id"]:      # odometry jumps shortly AFTER this primitive, while the robot is still
+                    del w["jump_after"][sub]
+                    w["jump_at"], w["jump_d"] = time.time() + w["exec_s"] + 0.05, d
+            for sub in list(w["drop_result_on"]):
+                if sub in req["id"]:
+                    w["drop_result_on"].remove(sub)
+                    # the server is still busy after the runner's wait: deadline + cancel/release (0.2 in the test) + this
+                    w["busy_until"] = time.time() + req.get("deadline_s", 0) + w["drop_busy_s"]
+                    w["active_id"] = req["id"]
+                    return
         self.busy_until = now + 0.0
         self.pending[req["id"]] = (now + read(self.path)["exec_s"], res)
 
@@ -192,6 +235,9 @@ class FakeProbe:
     def disk_free_gb(self, _p):
         return 100.0
 
+    def procs(self):
+        return [(None, None, c) for c in read(self.path)["procs"]]
+
     def pids_matching(self, needle):
         from transport import SystemProbe
         return SystemProbe().pids_matching(needle)
@@ -212,9 +258,12 @@ class FakeBringup:
         self.r, self.path = runner, path
 
     def start(self):
+        mode = self.r.s.get("motion", "dry")
         with world(self.path) as w:
             w["bringup_started"] += 1
             w["ours_alive"] = True
+            forced = w["force_bridge_dry_run"]
+            w["bridge_dry_run"] = (mode != "live") if forced is None else forced
         return {"rc": 0}
 
     def ours_alive(self):

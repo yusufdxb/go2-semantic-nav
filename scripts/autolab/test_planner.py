@@ -84,7 +84,7 @@ def test_plan_viewpoints_geofence_free_space_split_deterministic():
     b = P.plan_viewpoints(scores, feats, ranges, P.INITIAL_VIEWPOINTS, [], obstacles=xy)
     assert [v.to_dict() for v in a] == [v.to_dict() for v in b]
     assert len(a) == P.INITIAL_VIEWPOINTS
-    assert [v.split for v in a].count("heldout") == P.MIN_HELDOUT
+    assert [v.split for v in a].count("heldout") == P.INITIAL_VIEWPOINTS // 3 >= P.MIN_HELDOUT
     for v in a:
         assert math.hypot(v.x, v.y) <= P.GEOFENCE_M - P.GEOFENCE_MARGIN_M + 1e-9
         assert v.split == P.split_label(v.index)
@@ -92,8 +92,9 @@ def test_plan_viewpoints_geofence_free_space_split_deterministic():
         assert d > P.CLEARANCE_M   # candidates keep clearance to every obstacle point
     # re-plan continues the global index; earlier assignments never change
     more = P.plan_viewpoints(scores, feats, ranges, 6, a, round_no=1, weak_axes=["z"], obstacles=xy)
-    assert [v.index for v in more] == list(range(10, 16))
-    assert [v.split for v in more] == [P.split_label(i) for i in range(10, 16)]
+    k = P.INITIAL_VIEWPOINTS + 1
+    assert [v.index for v in more] == list(range(k, k + 6))
+    assert [v.split for v in more] == [P.split_label(i) for i in range(k, k + 6)]
 
 
 def test_weak_axes_steer_the_replan():
