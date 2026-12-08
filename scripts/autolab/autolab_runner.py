@@ -39,12 +39,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import planner as P  # noqa: E402
 import segments as S  # noqa: E402
+import transport as T  # noqa: E402
 from transport import SystemProbe  # noqa: E402
 
 STAGES = {  # number: (name, needs, robot, budget)  budget: attempts / motions / wall_s
     0: ("preflight", [], "still", {"attempts": 1, "motions": 0, "wall_s": 180}),
     1: ("bringup", [0], "still", {"attempts": 2, "motions": 2, "wall_s": 300}),
-    2: ("survey", [1], "turns", {"attempts": 2, "motions": 24, "wall_s": 900}),
+    2: ("survey", [1], "turns, one relocation walk", {"attempts": 2, "motions": 60, "wall_s": 1500}),
     3: ("latency", [1], "turns", {"attempts": 2, "motions": 3 * 2 * P.LATENCY_TURNS + 8, "wall_s": 1200}),
     4: ("viewpoints", [2], "walks", {"attempts": 2, "motions": 160, "wall_s": 2400}),
     5: ("calibrate", [4], "still", {"attempts": 2, "motions": 160, "wall_s": 5400}),
@@ -69,6 +70,10 @@ RESULT_CANCEL_S = 6.0                # server: deadline, then cancel (<= 6 s), t
 RESULT_RELEASE_S = 6.0
 RESULT_MARGIN_S = 3.0
 DONE = ("passed", "failed", "skipped")
+RELOCATE_OPEN_M = 1.5        # a survey heading counts as open with this much free range ahead
+RELOCATE_MIN_OPEN = 5        # fewer open headings than this (of 8) = cramped start: relocate once
+RELOCATE_MAX_M = 2.0         # at most this far (inside the 2.5 m geofence of the first origin)
+RELOCATE_STANDOFF_M = 1.2    # stop this short of the first LiDAR return along the corridor
 SAFETY_REFUSAL = re.compile(r"geofence|limit|busy|invalid|reject|unknown kind|not enabled", re.I)
 CLOCK_MIN_UNIX = 1767225600   # 2026-01-01: the Orin has no RTC and boots at 1970 unless run_lab.sh set it
 GROOT_PATTERNS = ("mosaic_node", "mosaic_bt_runner", "groot_system.launch")
@@ -141,6 +146,14 @@ class StageFailed(Exception):
 
 class MotionRefused(Exception):
     """The server refused a request (limits, geofence, busy): the robot did not move."""
+
+
+class ObstacleBlocked(MotionRefused):
+    """Go2Robot's own pre-motion clearance check refused it (`blocked: obstacle_*`): the robot did not move.
+
+    Not a safety stop: repeating the identical request can only be refused again (first live session
+    20261208T010332Z repeated one blocked turn 17 times). The caller backs away or gives up the target.
+    """
 
 
 def utc() -> str:
@@ -270,7 +283,9 @@ class Runner:
         c, s = math.cos(o[2]), math.sin(o[2])
         return (o[0] + c * p[0] - s * p[1], o[1] + s * p[0] + c * p[1], P.wrap(p[2] + o[2]))
 
-    def pose_now(self, timeout: float = 3.0):
+    def pose_now(self, timeout: float = 15.0):
+        # 15 s, not 3: right after a (re)start the /odom subscription can take several seconds of DDS
+        # discovery; a 3 s wait failed stage 4 on resume in session 20261208T010332Z with odometry at 39 Hz.
         t_end = time.monotonic() + timeout
         while time.monotonic() < t_end:
             p = self.tx.pose()
@@ -442,6 +457,11 @@ class Runner:
             raise SafetyPause(f"no result for {rid} within {wait_s:.0f} s")
         if not res.get("ok"):
             reason = str(res.get("reason", ""))
+            # Go2Robot's pre-motion clearance refusal, or the shield's obstacle stop (the robot stopped short
+            # of an obstacle; no e-stop, the shield clears by itself): repeating the same leg meets the same
+            # obstacle, so the caller backs away once or gives the target up. E-stop/guardian/lease still pause.
+            if re.match(r"blocked: obstacle|shield_obstacle_stop: obstacle", reason):
+                raise ObstacleBlocked(reason)
             if SAFETY_REFUSAL.search(reason) and not re.search(r"estop|e-stop|guardian|shield|lease", reason, re.I):
                 raise MotionRefused(reason)
             raise SafetyPause(reason or "primitive failed without a reason")
@@ -483,6 +503,16 @@ class Runner:
             ok = (st.get("session") == self.s["session"] and st.get("session_bound") is not False
                   and age is not None and age < 1.0
                   and (gf.get("session") in (None, self.s["session"])))
+            if ok and not getattr(self, "_results_matched", False):
+                # The server's result publisher must have discovered this process's subscription, or the
+                # first result after a (re)start is lost (session 20261208T010332Z: the clockab sit result
+                # was published 3.4 s after the request and never received). Graph discovery of the
+                # publisher plus a settle covers the reverse match.
+                if self.tx.publisher_count(T.RESULT_TOPIC) >= 1:
+                    self.tick(2.0)
+                    self._results_matched = True
+                else:
+                    ok = False
             if ok:
                 return
             if not logged:
@@ -523,7 +553,15 @@ class Runner:
             if not reqs:
                 return
             for r in reqs:
-                self.motion(st_n, step, r["kind"], r["args"])
+                try:
+                    self.motion(st_n, step, r["kind"], r["args"])
+                except ObstacleBlocked as e:
+                    if self.s.get("translation_locked") or getattr(self, "_backed_off", None) == (step, vp.id):
+                        raise MotionRefused(f"{vp.id}: {e} (already backed away once)") from e
+                    self._backed_off = (step, vp.id)
+                    self.ledger.append("obstacle_backoff", step=step, viewpoint=vp.id, reason=str(e))
+                    self.motion(st_n, step, "backup", {"m": 0.3})   # qualified backup, its own rear checks
+                    break                                            # re-plan from the new pose
         rest = P.legs_to(self.to_origin(self.pose_now()), vp, obstacles)
         if any(r["kind"] == "walk" for r in rest):
             raise MotionRefused(f"could not reach {vp.id} within 3 leg sets")
@@ -819,13 +857,87 @@ class Runner:
         return "bringup ok"
 
     def st2_survey(self, n: int) -> str:
+        r = self.survey_pass(n, "")
+        if r["valid_headings"] < P.N_HEADINGS - 2:
+            raise StageFailed(f"only {r['valid_headings']} of {P.N_HEADINGS} survey headings valid")
+        moved = self.step(n, "relocate", lambda: self.relocate(n))
+        if moved.get("moved"):
+            r = self.survey_pass(n, "R1_")
+            if r["valid_headings"] < P.N_HEADINGS - 2:
+                raise StageFailed(f"only {r['valid_headings']} of {P.N_HEADINGS} survey headings valid after relocation")
+            return f"{r['valid_headings']} headings (relocated {moved['walked_m']:.2f} m to open floor)"
+        return f"{r['valid_headings']} headings ({moved.get('why', 'not relocated')})"
+
+    def relocate(self, n: int) -> dict:
+        """Cramped start (owner, 2026-12-08: 'walk it somewhere more open, the room is huge'): walk once,
+        through the qualified walk primitive, toward the most open direction the survey LiDAR saw, then make
+        the new pose the session origin (a planned move, ledgered; not an odometry correction).
+
+        Cramped = fewer than RELOCATE_MIN_OPEN of the 8 survey headings have >= RELOCATE_OPEN_M free.
+        Target: the azimuth with the largest free corridor (+-15 deg), at most RELOCATE_MAX_M away, stopping
+        RELOCATE_STANDOFF_M short of the first return, with CLEARANCE_M kept along the path."""
+        sv = self.survey()
+        free = [h["free_ahead_m"] for h in sv["features"]]
+        n_open = sum(f >= RELOCATE_OPEN_M for f in free)
+        if n_open >= RELOCATE_MIN_OPEN:
+            return {"moved": False, "why": f"open enough ({n_open} of {len(free)} headings >= {RELOCATE_OPEN_M} m)"}
+        if self.s.get("translation_locked"):
+            return {"moved": False, "why": f"cramped but translations locked: {self.s['translation_locked']}"}
+        ranges = np.array(sv["ranges"])
+        obst = self.obstacles()
+        best = None
+        for k in range(0, 360, 5):
+            a = math.radians(k - 180)
+            corridor = P.range_at(ranges, a, math.radians(15))
+            d = min(RELOCATE_MAX_M, corridor - RELOCATE_STANDOFF_M)
+            if d < 0.5:
+                continue
+            tgt = (d * math.cos(a), d * math.sin(a))
+            if not P.path_clear((0.0, 0.0), tgt, obst, P.CLEARANCE_M * 0.6):
+                continue
+            if best is None or d > best[1]:
+                best = (a, d, corridor)
+        self.ledger.append("relocate_plan", open_headings=n_open, free_ahead=free,
+                           chosen=None if best is None else {"azimuth_deg": round(math.degrees(best[0]), 1),
+                                                             "walk_m": round(best[1], 2), "corridor_m": round(best[2], 2)})
+        if best is None:
+            return {"moved": False, "why": "cramped and no clear corridor >= 0.5 m"}
+        a, d, _ = best
+        self.turn_to(n, "reloc_turn", a)
+        p0 = self.pose_now()
+        left = d
+        while left >= P.WALK_MIN_M:
+            step = min(P.WALK_MAX_M, left)
+            try:
+                res = self.motion(n, "reloc_walk", "walk", {"m": P.q4(step)})
+            except ObstacleBlocked as e:
+                self.ledger.append("relocate_stopped", reason=str(e))
+                break
+            w = float(res.get("walked_m") or 0.0)
+            if w < 0.05:
+                break
+            left -= w
+        p1 = self.pose_now()
+        walked = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        if walked < 0.3:
+            return {"moved": False, "why": f"relocation walk got only {walked:.2f} m"}
+        old = self.s["origin"]
+        self.s["origin"] = list(p1)
+        self.s["last_pose_odom"] = list(p1)
+        self.save()
+        self.ledger.append("origin_relocated", old_origin=old, new_origin=list(p1), walked_m=round(walked, 3),
+                           why="planned relocation to open floor before viewpoint planning")
+        self.publish_origin()
+        return {"moved": True, "walked_m": walked, "new_origin": list(p1)}
+
+    def survey_pass(self, n: int, pre: str) -> dict:
         heads = P.survey_headings()
         feats = []
         for k, h in enumerate(heads):
             def do(k=k, h=h):
-                self.turn_to(n, f"H{k}", h)
+                self.turn_to(n, f"{pre}H{k}", h)
                 pose = self.pose_now()
-                v = self.capture_static(n, f"survey_H{k}")
+                v = self.capture_static(n, f"{pre}survey_H{k}")
                 out = {"heading": h, "valid": v["ok"], "pose_odom": list(pose), "segment": v["segment"]}
                 if v["ok"]:
                     seg = os.path.join(self.sdir, "capture", v["segment"])
@@ -834,9 +946,8 @@ class Runner:
                     np.save(os.path.join(seg, "obstacles_xy_origin.npy"), xy.astype(np.float32))
                     out["image"] = P.image_features(gray) if gray is not None else {}
                 return out
-            feats.append(self.step(n, f"H{k}", do))
-        self.step(n, "return", lambda: (self.turn_to(n, "return", 0.0), {"ok": True})[1])
-
+            feats.append(self.step(n, f"{pre}H{k}", do))
+        self.step(n, f"{pre}return", lambda: (self.turn_to(n, f"{pre}return", 0.0), {"ok": True})[1])
         def score():
             xy = [np.load(os.path.join(self.sdir, "capture", f["segment"], "obstacles_xy_origin.npy"))
                   for f in feats if f["valid"]]
@@ -859,10 +970,9 @@ class Runner:
             write_json_atomic(os.path.join(self.sdir, "results", "survey", "survey.json"), out)
             self.ledger.append("survey_scores", scores=sc, free_ahead=[h["free_ahead_m"] for h in hf])
             return {"valid_headings": sum(f["valid"] for f in feats)}
-        r = self.step(n, "score", lambda: self.compute(score))
-        if r["valid_headings"] < P.N_HEADINGS - 2:
-            raise StageFailed(f"only {r['valid_headings']} of {P.N_HEADINGS} survey headings valid")
-        return f"{r['valid_headings']} headings"
+        r = self.step(n, f"{pre}score", lambda: self.compute(score))
+        return r
+
 
     def st3_latency(self, n: int) -> str:
         for seq in range(1 + P.LATENCY_EXTRA_SEQUENCES):
