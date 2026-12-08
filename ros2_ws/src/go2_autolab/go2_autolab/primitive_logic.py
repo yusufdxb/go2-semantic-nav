@@ -154,39 +154,138 @@ def predict_end(kind: str, args: dict, pose: Pose) -> tuple:
     return x, y   # turn, stand, sit, hold: in place
 
 
+ODOM_JUMP_M = 0.3        # consecutive /odom samples further apart than this while still: a reset
+ODOM_JUMP_RAD = 0.3
+ODOM_MOVING_MPS = 1.0    # while a primitive runs, allowance per second between samples
+ODOM_MOVING_RPS = 1.5
+
+
+def parse_origin(raw: str) -> tuple:
+    """/gsn/autolab/geofence_origin: {"v":1,"session":str,"x","y","yaw"} -> (dict, None) or
+    (None, reason)."""
+    try:
+        msg = json.loads(raw)
+    except (TypeError, ValueError):
+        return None, 'bad_json'
+    if not isinstance(msg, dict) or msg.get('v') != PROTOCOL_VERSION:
+        return None, 'bad_version'
+    s = msg.get('session')
+    if not isinstance(s, str) or not s or len(s) > ID_MAX_LEN:
+        return None, 'bad_session'
+    vals = {k: _num(msg.get(k)) for k in ('x', 'y', 'yaw')}
+    if any(v is None for v in vals.values()):
+        return None, 'bad_pose'
+    return {'session': s, **vals}, None
+
+
+def heartbeat_session(raw: str) -> Optional[str]:
+    """The session named by a heartbeat message, None when it names none (ignored)."""
+    try:
+        msg = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    s = msg.get('session') if isinstance(msg, dict) else None
+    return s if isinstance(s, str) and s else None
+
+
 class Geofence:
-    """Origin = the session start pose (first request with odometry) or set explicitly.
-    Refuses a request whose predicted end lies more than radius_m from the origin."""
+    """Origin = the runner's session start pose (/gsn/autolab/geofence_origin), never implied.
+    Without an origin, or after an odometry discontinuity until a new origin arrives,
+    translating requests are refused. Otherwise refuses a request whose predicted end lies
+    more than radius_m from the origin."""
 
-    def __init__(self, radius_m: float = GEOFENCE_M_DEFAULT,
-                 origin: Optional[tuple] = None) -> None:
+    def __init__(self, radius_m: float = GEOFENCE_M_DEFAULT) -> None:
         self.radius_m = float(radius_m)
-        self.origin = None if origin is None else (float(origin[0]), float(origin[1]))
+        self.origin: Optional[tuple] = None
+        self.session: Optional[str] = None
+        self.discontinuity: Optional[str] = None
+        self._lock = threading.Lock()
 
-    def set_origin(self, pose: Pose) -> None:
-        self.origin = (float(pose[0]), float(pose[1]))
+    def set_origin(self, x: float, y: float, session: str) -> None:
+        with self._lock:
+            self.origin, self.session = (float(x), float(y)), session
+            self.discontinuity = None
+
+    def mark_discontinuity(self, why: str) -> None:
+        with self._lock:
+            self.discontinuity = why
 
     def check(self, kind: str, args: dict, pose: Optional[Pose]) -> Optional[str]:
+        with self._lock:
+            origin, disc = self.origin, self.discontinuity
+        if origin is None:
+            return 'geofence: no origin'
+        if disc is not None:
+            return 'geofence: odom discontinuity'
         if pose is None:
             return 'odom_unavailable: geofence needs a fresh /odom pose'
-        if self.origin is None:
-            self.set_origin(pose)
         ex, ey = predict_end(kind, args, pose)
-        d = math.hypot(ex - self.origin[0], ey - self.origin[1])
+        d = math.hypot(ex - origin[0], ey - origin[1])
         if d > self.radius_m + 1e-9:
             return f'geofence: predicted end {d:.2f} m from origin > {self.radius_m:.2f} m'
         return None
 
 
+class OdomWatch:
+    """Flags an odometry discontinuity: a frame change, a stamp going backwards, or a jump
+    between consecutive samples beyond ODOM_JUMP_M / ODOM_JUMP_RAD (plus, while a primitive
+    runs, what the robot can cover between the samples)."""
+
+    def __init__(self) -> None:
+        self.last: Optional[tuple] = None   # (frame, stamp, x, y, yaw)
+
+    def update(self, frame: str, stamp: float, pose: Pose, moving: bool) -> Optional[str]:
+        prev, self.last = self.last, (frame, stamp, *pose)
+        if prev is None:
+            return None
+        pframe, pstamp, px, py, pyaw = prev
+        if frame != pframe:
+            return f'odom frame changed {pframe!r} -> {frame!r}'
+        if stamp < pstamp:
+            return f'odom stamp went back {pstamp - stamp:.3f} s'
+        dt = min(max(stamp - pstamp, 0.0), 2.0)
+        lim_m = ODOM_JUMP_M + (ODOM_MOVING_MPS * dt if moving else 0.0)
+        lim_r = ODOM_JUMP_RAD + (ODOM_MOVING_RPS * dt if moving else 0.0)
+        d = math.hypot(pose[0] - px, pose[1] - py)
+        dyaw = abs(math.atan2(math.sin(pose[2] - pyaw), math.cos(pose[2] - pyaw)))
+        if d > lim_m:
+            return f'odom jumped {d:.2f} m'
+        if dyaw > lim_r:
+            return f'odom yaw jumped {dyaw:.2f} rad'
+        return None
+
+
 class Heartbeat:
+    """Bound to one session: the session of the current origin message, or before any origin,
+    the first session seen on the heartbeat topic. Heartbeats of any other session are
+    ignored (they keep nothing alive). A new session resets the heartbeat."""
+
     def __init__(self, timeout_s: float = HEARTBEAT_TIMEOUT_S) -> None:
         self.timeout_s = float(timeout_s)
         self.last: Optional[float] = None
+        self.session: Optional[str] = None
+        self.bound = False            # True: bound by an origin message (not provisional)
+        self.ignored = 0
         self._lock = threading.Lock()
 
-    def beat(self, t: float) -> None:
+    def bind(self, session: str) -> None:
         with self._lock:
+            if session != self.session:
+                self.last = None
+            self.session, self.bound = session, True
+
+    def beat(self, t: float, session: Optional[str]) -> bool:
+        with self._lock:
+            if session is None:
+                self.ignored += 1
+                return False
+            if self.session is None:
+                self.session = session          # provisional until an origin binds one
+            if session != self.session:
+                self.ignored += 1
+                return False
             self.last = t
+            return True
 
     def age(self, t: float) -> Optional[float]:
         with self._lock:
@@ -207,12 +306,15 @@ class MotionHandle(Protocol):     # Go2Robot's _Motion / TurnEscape / StepOut* d
 class Backend(Protocol):
     def motion_block(self) -> Optional[str]: ...          # why no motion may start now
     def arm(self, req_id: str, kind: str) -> Optional[str]: ...   # lease; None = held
-    def start(self, kind: str, args: dict) -> MotionHandle: ...
+    def begin(self, kind: str) -> None: ...               # a supervised step starts (posture guard)
+    def start(self, kind: str, args: dict) -> MotionHandle: ...   # beats the lease meanwhile
     def beat(self) -> None: ...
     def supervision_problem(self) -> Optional[str]: ...   # guardian fire, lease loss
+    def posture_problem(self, kind: str) -> Optional[str]: ...    # posture guard code
     def safety_stop(self, since: float) -> Optional[str]: ...  # e-stop, bridge stop
     def release(self, handle: Optional[MotionHandle], kind: str) -> None: ...
     def shutdown(self) -> None: ...
+    def bridge_flags(self) -> dict: ...
 
 
 class HoldHandle:
@@ -278,6 +380,10 @@ class Runner:
         self.active: Optional[Request] = None
         self.stopping = threading.Event()
         self.last_safety: Optional[str] = None
+        # idle | starting | running | cancelling | releasing: the runner waits for idle after a
+        # cancel instead of resending (status topic)
+        self.phase = 'idle'
+        self.cancel_reason: Optional[str] = None
 
     # -- admission (non-blocking) --
 
@@ -302,15 +408,13 @@ class Runner:
             if self.active is not None:
                 return None, self.reject(req.id, req.kind, f'busy: {self.active.id}')
             pose = self.odom_pose()
-            if self.geofence.origin is None and pose is not None:
-                self.geofence.set_origin(pose)      # the session start pose
             if req.kind in TRANSLATING:
                 why = self.geofence.check(req.kind, req.args, pose)
                 if why:
                     return None, self.reject(req.id, req.kind, why)
             elif req.kind == 'turn' and pose is None:
                 return None, self.reject(req.id, req.kind, 'odom_unavailable')
-            self.active = req
+            self.active, self.phase, self.cancel_reason = req, 'starting', None
         return req, None
 
     # -- execution (blocking, worker thread) --
@@ -320,7 +424,7 @@ class Runner:
             return self._run(req)
         finally:
             with self._lock:
-                self.active = None
+                self.active, self.phase = None, 'idle'
 
     def _result(self, req, t0, pose0, ok, reason, mosaic=None, safety=None) -> dict:
         out = {'v': PROTOCOL_VERSION, 'id': req.id, 'kind': req.kind, 'ok': bool(ok),
@@ -350,21 +454,27 @@ class Runner:
         handle = None
         cancel, safety, cancel_t = None, None, None
         try:
+            self.backend.begin(req.kind)     # SupervisedSkill.start: posture guard begin
             if req.kind == 'hold':
                 handle = HoldHandle(req.args['s'], self.clock)
             else:
-                handle = self.backend.start(req.kind, req.args)
+                handle = self.backend.start(req.kind, req.args)   # beats while it blocks
+            self.phase = 'running'
             while True:
                 self.backend.beat()
-                if handle.done():
+                if handle.done():            # ticks the Go2Robot motion, also while cancelling
                     break
                 now = self.clock()
                 if cancel is None:
                     sup = self.backend.supervision_problem()
+                    pos = None if sup else self.backend.posture_problem(req.kind)
                     stop = self.backend.safety_stop(t0)
                     if sup:
                         # SupervisedSkill's own cancel text: Go2Robot latches the e-stop on it
                         cancel, safety = f'supervision: {sup}', f'supervision: {sup}'
+                    elif pos:
+                        # SupervisedSkill.poll's posture abort text (also latches in Go2Robot)
+                        cancel, safety = f'posture_unsafe: {pos}', f'posture_unsafe: {pos}'
                     elif stop:
                         cancel, safety = f'autolab: safety stop: {stop}', stop
                     elif not self.heartbeat.fresh(now):
@@ -375,6 +485,7 @@ class Runner:
                         cancel = 'autolab: deadline'
                     if cancel is not None:
                         cancel_t = now
+                        self.phase, self.cancel_reason = 'cancelling', cancel
                         handle.cancel(cancel)
                 elif now - cancel_t > self.cancel_confirm_s:
                     break     # stop not confirmed: release() fails safe (guardian fires)
@@ -387,6 +498,7 @@ class Runner:
                 except Exception:  # noqa: BLE001
                     pass
         finally:
+            self.phase = 'releasing'
             self.backend.release(handle, req.kind)
         res = {}
         if handle is not None:

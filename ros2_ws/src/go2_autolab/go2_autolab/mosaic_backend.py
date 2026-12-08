@@ -13,7 +13,14 @@ release_when_settled. Nothing here publishes a velocity; Go2Robot does, on its q
 
 from __future__ import annotations
 
+import threading
 from typing import Optional
+
+# SupervisedSkill leaves the posture guard off for MotionClass NONE and POSTURE
+# (agent_runtime.POSTURE_UNWATCHED): sit and stand. Every other kind is locomotion, or (hold)
+# standing still under a locomotion lease, and is watched.
+POSTURE_UNWATCHED_KINDS = ('sit', 'stand')
+POSTURE_TOPIC = '/mosaic/posture'
 
 
 def _dry(v) -> Optional[bool]:
@@ -26,12 +33,18 @@ class MosaicBackend:
         # imported here: the MOSAIC install is a runtime dependency (overlay underneath)
         from mosaic_ros.adapters.go2_primitives import make_go2_robot
         from mosaic_ros.adapters.go2_primitives_logic import Go2Config
-        from mosaic_ros.agent_runtime import POSTURE_CANCEL_CONFIRM_S, release_when_settled
+        from mosaic_ros.agent_runtime import (POSTURE_ABORT_GRACE_S, POSTURE_CANCEL_CONFIRM_S,
+                                              PostureCache, beating, install_posture_guard,
+                                              release_when_settled)
+        from std_msgs.msg import String
         from mosaic_ros.lease_renewal import RenewalConfig, go2_renewal_check
         from mosaic_ros.supervision import Supervision
         from mosaic_ros.supervision_logic import SupervisionConfig
 
         self._release_when_settled = release_when_settled
+        self._beating = beating
+        # release_when_settled and shutdown never overlap (both end the lease)
+        self._end_lock = threading.Lock()
         self._posture_confirm_s = POSTURE_CANCEL_CONFIRM_S
         self.cancel_confirm_s = float(cancel_confirm_s)
         self.turn_fallback = bool(turn_fallback)
@@ -51,6 +64,11 @@ class MosaicBackend:
             RenewalConfig(runner_beat_s=None, scan_max_age_s=1.0, posture_max_age_s=1.0))
         self.sup.logic.stopped_check = self.robot.motions_settled
         self.sup.logic.on_renewal_withheld = lambda why: log.warning(f'lease withheld: {why}')
+        # the posture guard, wired as mosaic_node.py:1368-1369 and :1450 do (grace 0.5 s,
+        # mosaic_node's posture.abort_grace_s default)
+        self.posture = PostureCache()
+        self.guard = install_posture_guard(self.sup, self.posture, POSTURE_ABORT_GRACE_S)
+        node.create_subscription(String, POSTURE_TOPIC, lambda m: self.posture.on_msg(m.data), 10)
         log.info('MosaicBackend: Go2Robot + Supervision constructed (no mosaic_node)')
 
     # -- Backend protocol --
@@ -64,7 +82,23 @@ class MosaicBackend:
     def arm(self, req_id: str, kind: str) -> Optional[str]:
         return self.sup.arm(f'autolab-{req_id}', f'autolab_{kind}')
 
+    def begin(self, kind: str) -> None:
+        if kind not in POSTURE_UNWATCHED_KINDS:
+            self.guard.begin()
+
+    def posture_problem(self, kind: str) -> Optional[str]:
+        if kind in POSTURE_UNWATCHED_KINDS:
+            return None
+        return self.guard.check()
+
     def start(self, kind: str, args: dict):
+        # SupervisedSkill.start: a start can block (_await_posture up to posture_wait_s, the
+        # scan prechecks); the lease is beaten meanwhile, only while the robot is measured
+        # stopped and the supervision check is clear (START_BEAT_MAX_S bound)
+        with self._beating(self.sup, only_while=self.robot.motions_settled):
+            return self._start(kind, args)
+
+    def _start(self, kind: str, args: dict):
         r = self.robot
         if kind == 'turn':
             # fallback False: the plain closed-loop cmd_rotate turn, no step-out walk inside it
@@ -95,9 +129,25 @@ class MosaicBackend:
     def release(self, handle, kind: str) -> None:
         settled = None if handle is None else getattr(handle, 'settled', None)
         confirm = self._posture_confirm_s if kind in ('sit', 'stand') else self.cancel_confirm_s
-        self._release_when_settled(self.sup, settled, f'autolab_{kind}', confirm)
+        with self._end_lock:
+            self._release_when_settled(self.sup, settled, f'autolab_{kind}', confirm)
+
+    def bridge_flags(self) -> dict:
+        r = self.robot
+        with r.lock:
+            b, bt, est = dict(r.bridge or {}), r.bridge_t, bool(r.estop_value)
+        now = r.clock()
+        return {'age_s': None if bt is None else round(now - bt, 2),
+                'estop_topic': est,
+                **{k: b.get(k) for k in ('estopped', 'estop_latched', 'start_latched',
+                                         'rearm_required', 'inhibited', 'inhibit_reason',
+                                         'first_motion_hold', 'dry_run', 'shield_estopped')}}
 
     def shutdown(self) -> None:
+        with self._end_lock:
+            self._shutdown()
+
+    def _shutdown(self) -> None:
         try:
             self.robot.shutdown_stop()  # zero + e-stop latch if moving; never sits
         finally:

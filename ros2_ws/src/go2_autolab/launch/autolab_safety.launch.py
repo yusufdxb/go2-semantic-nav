@@ -71,6 +71,11 @@ def generate_launch_description():
              remappings=[('cloud_in', '/go2/lidar/points'), ('scan', '/scan')]),
         Node(package='go2_autolab', executable='primitive_server',
              name='autolab_primitive_server', output='screen',
+             # on shutdown the server cancels the active request and releases the lease
+             # (worst case: remaining deadline + 6 s cancel + 6 s release); launch's default
+             # 5 s before SIGTERM would cut that short. A kill still fails safe: the lease
+             # stops and the guardian fires.
+             sigterm_timeout='60', sigkill_timeout='10',
              parameters=[{'geofence_m': ParameterValue(LaunchConfiguration('geofence_m'),
                                                        value_type=float),
                           'enable_nav_goal': as_bool(LaunchConfiguration('enable_nav_goal')),

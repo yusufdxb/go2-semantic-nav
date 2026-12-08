@@ -67,10 +67,12 @@ def test_predict_end():
     assert pl.predict_end('nav_goal', {'x': 5, 'y': 6, 'yaw': 0}, (0, 0, 0)) == (5, 6)
 
 
-def test_geofence_origin_first_pose_and_refusal():
+def test_geofence_needs_origin_then_refuses_outside():
     g = pl.Geofence(2.5)
-    assert g.check('walk', {'m': 1.0}, (1.0, 0.0, 0.0)) is None    # origin set to (1, 0)
-    assert g.origin == (1.0, 0.0)
+    assert g.check('walk', {'m': 1.0}, (1.0, 0.0, 0.0)) == 'geofence: no origin'
+    assert g.origin is None                       # never implied from a pose
+    g.set_origin(1.0, 0.0, 'S')
+    assert g.check('walk', {'m': 1.0}, (1.0, 0.0, 0.0)) is None
     assert g.check('walk', {'m': 1.0}, (2.0, 0.0, 0.0)) is None    # ends 2.0 from origin
     assert g.check('walk', {'m': 1.0}, (3.0, 0.0, 0.0)).startswith('geofence')  # 3.0 > 2.5
     assert g.check('walk', {'m': 1.0}, (3.0, 0.0, math.pi)) is None  # walking back in
@@ -82,8 +84,44 @@ def test_geofence_origin_first_pose_and_refusal():
 def test_heartbeat():
     h = pl.Heartbeat(1.5)
     assert not h.fresh(10.0)
-    h.beat(10.0)
+    h.beat(10.0, 'S')
     assert h.fresh(11.5) and not h.fresh(11.51)
+
+
+def test_heartbeat_session_binding():
+    h = pl.Heartbeat(1.5)
+    assert not h.beat(10.0, None)                  # no session: ignored
+    assert h.beat(10.0, 'A') and h.session == 'A' and not h.bound   # provisional
+    assert not h.beat(11.0, 'B') and h.age(11.0) == 1.0              # other session: ignored
+    h.bind('B')                                    # the origin message names B
+    assert h.bound and h.last is None and not h.fresh(11.0)
+    assert not h.beat(11.2, 'A') and not h.fresh(11.2)
+    assert h.beat(11.3, 'B') and h.fresh(11.3) and h.ignored == 3
+    assert pl.heartbeat_session('{"session": "B", "t": 1}') == 'B'
+    assert pl.heartbeat_session('{}') is None and pl.heartbeat_session('x') is None
+
+
+def test_parse_origin():
+    o, why = pl.parse_origin(json.dumps({'v': 1, 'session': 's1', 'x': 1, 'y': 2, 'yaw': 0.1}))
+    assert why is None and o == {'session': 's1', 'x': 1.0, 'y': 2.0, 'yaw': 0.1}
+    assert pl.parse_origin(json.dumps({'v': 1, 'x': 1, 'y': 2, 'yaw': 0}))[1] == 'bad_session'
+    assert pl.parse_origin(json.dumps({'v': 1, 'session': 's', 'x': 1, 'yaw': 0}))[1] == \
+        'bad_pose'
+    assert pl.parse_origin('nope')[1] == 'bad_json'
+
+
+def test_odom_watch():
+    w = pl.OdomWatch()
+    assert w.update('odom', 1.00, (0, 0, 0), False) is None
+    assert w.update('odom', 1.02, (0.01, 0, 0.01), False) is None
+    assert w.update('odom', 1.04, (0.5, 0, 0.01), False).startswith('odom jumped')
+    assert w.update('odom', 1.06, (0.5, 0, 0.5), False).startswith('odom yaw jumped')
+    assert w.update('odom', 1.08, (0.5, 0, 0.5), False) is None
+    assert w.update('odom', 1.00, (0.5, 0, 0.5), False).startswith('odom stamp went back')
+    assert w.update('odom2', 1.10, (0.5, 0, 0.5), False).startswith('odom frame changed')
+    # while a primitive runs, what the robot can cover between samples is allowed
+    assert w.update('odom2', 1.30, (0.75, 0, 0.5), True) is None
+    assert w.update('odom2', 1.32, (1.2, 0, 0.5), True).startswith('odom jumped')
 
 
 # -- runner with a fake backend --
@@ -127,6 +165,7 @@ class FakeBackend:
         self.arm_why = None
         self.sup = None
         self.stop = None
+        self.posture = None
         self.calls = []
         self.armed = False
         self.handle = None
@@ -153,6 +192,15 @@ class FakeBackend:
     def supervision_problem(self):
         return self.sup
 
+    def begin(self, kind):
+        self.calls.append(('begin', kind))
+
+    def posture_problem(self, kind):
+        return self.posture
+
+    def bridge_flags(self):
+        return {}
+
     def safety_stop(self, since):
         return self.stop
 
@@ -169,7 +217,9 @@ def make(pose=(0.0, 0.0, 0.0)):
     b = FakeBackend(c)
     holder = {'pose': pose}
     r = pl.Runner(backend=b, odom_pose=lambda: holder['pose'], clock=c, sleep=c.sleep)
-    r.heartbeat.beat(c())
+    r.geofence.set_origin(0.0, 0.0, 'S')
+    r.heartbeat.bind('S')
+    r.heartbeat.beat(c(), 'S')
     return r, b, c, holder
 
 
@@ -179,7 +229,8 @@ def test_request_to_result_and_lease_released():
     assert rej is None and r.active is q
     res = r.run(q)
     assert res['ok'] and res['turned_rad'] == 0.5 and res['odom_start'] == res['odom_end']
-    assert [x[0] for x in b.calls] == ['arm', 'start', 'release'] and r.active is None
+    assert [x[0] for x in b.calls] == ['arm', 'begin', 'start', 'release'] and r.active is None
+    assert r.phase == 'idle'
 
 
 def test_busy_rejected():
@@ -197,8 +248,6 @@ def test_over_limit_rejected_without_backend_call():
 
 def test_geofence_rejection_in_runner():
     r, b, c, h = make(pose=(0.0, 0.0, 0.0))
-    r.try_begin(req('stand'))     # first request sets the origin at (0, 0)
-    r.active = None
     h['pose'] = (2.0, 0.0, 0.0)
     _, rej = r.try_begin(req('walk', {'m': 1.0}, rid='w'))
     assert 'geofence' in rej['reason']
@@ -209,7 +258,7 @@ def test_stale_heartbeat_rejects_and_loss_cancels():
     c.t += 2.0
     _, rej = r.try_begin(req('turn', {'rad': 0.5}))
     assert rej['reason'] == 'rejected: heartbeat_stale'
-    r.heartbeat.beat(c())
+    r.heartbeat.beat(c(), 'S')
     b.dur = 10.0
     q, _ = r.try_begin(req('turn', {'rad': 0.5}))
     res = r.run(q)           # no beats during the run: lost after 1.5 s
@@ -230,7 +279,7 @@ def test_safety_events_end_primitive(attr, value, cancel_prefix):
     orig_beat = b.beat
 
     def beat():
-        r.heartbeat.beat(c())
+        r.heartbeat.beat(c(), 'S')
         if c.t > 101.0:
             setattr(b, attr, value)
         orig_beat()
@@ -268,16 +317,17 @@ def test_hold_keeps_lease_and_ends_ok():
     r, b, c, _ = make()
     q, _ = r.try_begin(req('hold', {'s': 3}))
     orig = b.beat
-    b.beat = lambda: (r.heartbeat.beat(c()), orig())
+    b.beat = lambda: (r.heartbeat.beat(c(), 'S'), orig())
     res = r.run(q)
-    assert res['ok'] and res['held_s'] >= 3 and b.calls == [('arm', 'hold'), ('release', 'hold')]
+    assert res['ok'] and res['held_s'] >= 3
+    assert b.calls == [('arm', 'hold'), ('begin', 'hold'), ('release', 'hold')]
 
 
 def test_deadline_cancels():
     r, b, c, _ = make()
     b.dur = 100.0
     q, _ = r.try_begin(req('turn', {'rad': 0.5}, deadline_s=2))
-    b.beat = lambda: r.heartbeat.beat(c())
+    b.beat = lambda: r.heartbeat.beat(c(), 'S')
     res = r.run(q)
     assert not res['ok'] and res['reason'].startswith('autolab: deadline')
 
@@ -303,7 +353,7 @@ def test_shutdown_flag_cancels():
     r, b, c, _ = make()
     b.dur = 100.0
     q, _ = r.try_begin(req('turn', {'rad': 0.5}))
-    b.beat = lambda: (r.heartbeat.beat(c()), c.t > 101 and r.stopping.set())
+    b.beat = lambda: (r.heartbeat.beat(c(), 'S'), c.t > 101 and r.stopping.set())
     res = r.run(q)
     assert res['reason'].startswith('autolab: shutdown')
     _, rej = r.try_begin(req('turn', {'rad': 0.5}, rid='after'))
@@ -322,3 +372,60 @@ def test_threads_one_at_a_time():
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert sum(1 for q, rej in results if q is not None) == 1
+
+
+def test_no_origin_refuses_translating_allows_in_place():
+    c = Clock()
+    b = FakeBackend(c)
+    r = pl.Runner(backend=b, odom_pose=lambda: (0.0, 0.0, 0.0), clock=c, sleep=c.sleep)
+    r.heartbeat.beat(c(), 'S')
+    for kind, args in (('walk', {'m': 0.5}), ('backup', {'m': 0.2})):
+        _, rej = r.try_begin(req(kind, args))
+        assert rej['reason'] == 'rejected: geofence: no origin'
+    r.nav_goal_enabled = True
+    _, rej = r.try_begin(req('nav_goal', {'x': 0.1, 'y': 0, 'yaw': 0}))
+    assert rej['reason'] == 'rejected: geofence: no origin'
+    for kind, args in (('turn', {'rad': 0.5}), ('stand', {}), ('sit', {}), ('hold', {'s': 1})):
+        q, rej = r.try_begin(req(kind, args, rid=kind))
+        assert rej is None, rej
+        r.active = None
+
+
+def test_discontinuity_refuses_until_new_origin():
+    r, b, c, h = make()
+    r.geofence.mark_discontinuity('odom jumped 0.80 m')
+    _, rej = r.try_begin(req('walk', {'m': 0.5}))
+    assert rej['reason'] == 'rejected: geofence: odom discontinuity'
+    q, rej = r.try_begin(req('turn', {'rad': 0.5}, rid='t'))
+    assert rej is None
+    r.active = None
+    r.geofence.set_origin(0.0, 0.0, 'S')
+    q, rej = r.try_begin(req('walk', {'m': 0.5}, rid='w2'))
+    assert rej is None
+
+
+def test_other_session_heartbeat_does_not_keep_motion_alive():
+    r, b, c, _ = make()
+    b.dur = 10.0
+    q, _ = r.try_begin(req('walk', {'m': 0.5}))
+    b.beat = lambda: r.heartbeat.beat(c(), 'OTHER')
+    res = r.run(q)
+    assert res['reason'].startswith('autolab: heartbeat lost') and r.heartbeat.ignored > 0
+
+
+def test_posture_unsafe_aborts_watched_kind():
+    r, b, c, _ = make()
+    b.dur = 10.0
+    q, _ = r.try_begin(req('walk', {'m': 0.5}))
+    phases = []
+
+    def beat():
+        r.heartbeat.beat(c(), 'S')
+        phases.append(r.phase)
+        if c.t > 101.0:
+            b.posture = 'POSTURE_UNKNOWN'
+    b.beat = beat
+    res = r.run(q)
+    assert not res['ok'] and res['safety'] == 'posture_unsafe: POSTURE_UNKNOWN'
+    assert b.handle.cancelled == 'posture_unsafe: POSTURE_UNKNOWN'
+    assert ('begin', 'walk') in b.calls and 'running' in phases
